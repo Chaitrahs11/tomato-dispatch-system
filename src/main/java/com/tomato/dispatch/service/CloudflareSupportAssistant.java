@@ -4,8 +4,12 @@ import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 
+import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,6 +19,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
+
+import tools.jackson.databind.JsonNode;
 
 @Service
 public class CloudflareSupportAssistant {
@@ -64,9 +70,8 @@ public class CloudflareSupportAssistant {
 			ApiResponse toolResponse = request(Map.of("messages", messages, "tools", List.of(orderFactsTool())));
 			List<ApiToolCall> toolCalls = toolResponse.result().tool_calls();
 			if (toolCalls == null || toolCalls.isEmpty()) {
-				boolean hasText = toolResponse.result().response() != null
-						&& !toolResponse.result().response().isBlank();
-				throw new CloudflareAiException("Model returned no tool calls; text response present: " + hasText);
+				throw new CloudflareAiException("Model returned no tool calls; "
+						+ toolResponse.result().safeShape());
 			}
 			if (toolCalls.size() != 1) {
 				throw new CloudflareAiException("Model returned an unexpected number of tool calls");
@@ -156,7 +161,51 @@ public class CloudflareSupportAssistant {
 	private record ApiResponse(boolean success, ApiResult result) {
 	}
 
-	private record ApiResult(String response, List<ApiToolCall> tool_calls) {
+	private static final class ApiResult {
+
+		private static final Set<String> KNOWN_FIELDS = Set.of(
+				"choices", "output", "message", "messages", "content", "text", "usage",
+				"errors", "finish_reason", "status", "result");
+
+		private String response;
+		private List<ApiToolCall> toolCalls;
+		private final Map<String, String> knownExtraFields = new TreeMap<>();
+		private int unknownExtraFields;
+
+		@JsonProperty("response")
+		void setResponse(String response) {
+			this.response = response;
+		}
+
+		@JsonProperty("tool_calls")
+		void setToolCalls(List<ApiToolCall> toolCalls) {
+			this.toolCalls = toolCalls;
+		}
+
+		@JsonAnySetter
+		void recordExtraField(String name, JsonNode value) {
+			if (KNOWN_FIELDS.contains(name)) {
+				knownExtraFields.put(name, value.getNodeType().name());
+			}
+			else {
+				unknownExtraFields++;
+			}
+		}
+
+		String response() {
+			return response;
+		}
+
+		List<ApiToolCall> tool_calls() {
+			return toolCalls;
+		}
+
+		String safeShape() {
+			String responseState = response == null ? "missing-or-null" : response.isBlank() ? "blank" : "present";
+			String toolCallsState = toolCalls == null ? "missing-or-null" : toolCalls.isEmpty() ? "empty" : "present";
+			return "response=" + responseState + ", tool_calls=" + toolCallsState
+					+ ", recognized extra fields=" + knownExtraFields + ", other field count=" + unknownExtraFields;
+		}
 	}
 
 	private record ApiToolCall(String id, String type, ApiToolFunction function) {

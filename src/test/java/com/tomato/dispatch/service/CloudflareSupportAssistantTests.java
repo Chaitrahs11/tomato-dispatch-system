@@ -92,12 +92,29 @@ class CloudflareSupportAssistantTests {
 	void logsSafeReasonWhenModelDoesNotCallATool(CapturedOutput output) {
 		server.expect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
 				.andRespond(withSuccess("""
-						{"success":true,"result":{"response":"private-model-text"}}
+						{"success":true,"result":{"response":"private-model-text",
+						  "choices":[{"content":"private-choice-text"}],
+						  "private-field-name":"private-field-value"}}
 						""", MediaType.APPLICATION_JSON));
 		assertTrue(assistant.answer("GENERAL", () -> facts).isEmpty());
-		assertTrue(output.getOut().contains("Model returned no tool calls; text response present: true"));
+		assertTrue(output.getOut().contains("response=present, tool_calls=missing-or-null"));
+		assertTrue(output.getOut().contains("recognized extra fields={choices=ARRAY}, other field count=1"));
 		assertFalse(output.getOut().contains("private-model-text"));
+		assertFalse(output.getOut().contains("private-choice-text"));
+		assertFalse(output.getOut().contains("private-field-name"));
+		assertFalse(output.getOut().contains("private-field-value"));
 		assertFalse(output.getOut().contains("test-token"));
+		server.verify();
+	}
+
+	@Test
+	void logsNullAndEmptyResponseShapes(CapturedOutput output) {
+		server.expect(jsonPath("$.tools[0].function.name").exists())
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"response":"","tool_calls":[]}}
+						""", MediaType.APPLICATION_JSON));
+		assertTrue(assistant.answer("GENERAL", () -> facts).isEmpty());
+		assertTrue(output.getOut().contains("response=blank, tool_calls=empty"));
 		server.verify();
 	}
 }
