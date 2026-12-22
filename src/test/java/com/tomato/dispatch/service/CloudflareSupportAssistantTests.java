@@ -12,11 +12,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 
+@ExtendWith(OutputCaptureExtension.class)
 class CloudflareSupportAssistantTests {
 
 	private MockRestServiceServer server;
@@ -82,5 +86,18 @@ class CloudflareSupportAssistantTests {
 				new CloudflareSupportAssistant(RestClient.create(), "", "", "test-model");
 		assertFalse(unconfigured.isConfigured());
 		assertTrue(unconfigured.answer("GENERAL", () -> facts).isEmpty());
+	}
+
+	@Test
+	void logsSafeReasonWhenModelDoesNotCallATool(CapturedOutput output) {
+		server.expect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"response":"private-model-text"}}
+						""", MediaType.APPLICATION_JSON));
+		assertTrue(assistant.answer("GENERAL", () -> facts).isEmpty());
+		assertTrue(output.getOut().contains("Model returned no tool calls; text response present: true"));
+		assertFalse(output.getOut().contains("private-model-text"));
+		assertFalse(output.getOut().contains("test-token"));
+		server.verify();
 	}
 }

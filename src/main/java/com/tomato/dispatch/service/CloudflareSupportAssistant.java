@@ -14,6 +14,7 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 
 @Service
 public class CloudflareSupportAssistant {
@@ -61,15 +62,22 @@ public class CloudflareSupportAssistant {
 							"Request category: " + intent
 									+ ". Call get_authorized_order_facts before answering."));
 			ApiResponse toolResponse = request(Map.of("messages", messages, "tools", List.of(orderFactsTool())));
-			if (toolResponse.result() == null || toolResponse.result().tool_calls() == null
-					|| toolResponse.result().tool_calls().size() != 1
-					|| toolResponse.result().tool_calls().get(0).function() == null
-					|| !"get_authorized_order_facts".equals(
-							toolResponse.result().tool_calls().get(0).function().name())) {
-				throw new CloudflareAiException("Model did not request the allowed order-facts tool");
+			List<ApiToolCall> toolCalls = toolResponse.result().tool_calls();
+			if (toolCalls == null || toolCalls.isEmpty()) {
+				boolean hasText = toolResponse.result().response() != null
+						&& !toolResponse.result().response().isBlank();
+				throw new CloudflareAiException("Model returned no tool calls; text response present: " + hasText);
 			}
-
-			ApiToolCall toolCall = toolResponse.result().tool_calls().get(0);
+			if (toolCalls.size() != 1) {
+				throw new CloudflareAiException("Model returned an unexpected number of tool calls");
+			}
+			ApiToolCall toolCall = toolCalls.get(0);
+			if (toolCall == null || toolCall.function() == null) {
+				throw new CloudflareAiException("Model tool call did not contain a nested function");
+			}
+			if (!"get_authorized_order_facts".equals(toolCall.function().name())) {
+				throw new CloudflareAiException("Model requested an unauthorized tool");
+			}
 			if (toolCall.id() == null || toolCall.id().isBlank()) {
 				throw new CloudflareAiException("Model returned a tool call without an ID");
 			}
@@ -91,7 +99,16 @@ public class CloudflareSupportAssistant {
 			}
 			return Optional.of(new Answer(answer.trim(), facts));
 		}
-		catch (RestClientException | CloudflareAiException ex) {
+		catch (CloudflareAiException ex) {
+			log.warn("Cloudflare Workers AI failed; using rule-based support answer ({})", ex.getMessage());
+			return Optional.empty();
+		}
+		catch (RestClientResponseException ex) {
+			log.warn("Cloudflare Workers AI failed; using rule-based support answer (HTTP {})",
+					ex.getStatusCode().value());
+			return Optional.empty();
+		}
+		catch (RestClientException ex) {
 			log.warn("Cloudflare Workers AI failed; using rule-based support answer ({})",
 					ex.getClass().getSimpleName());
 			return Optional.empty();
@@ -108,8 +125,14 @@ public class CloudflareSupportAssistant {
 				.body(body)
 				.retrieve()
 				.body(ApiResponse.class);
-		if (response == null || !response.success() || response.result() == null) {
-			throw new CloudflareAiException("Cloudflare Workers AI returned an unsuccessful response");
+		if (response == null) {
+			throw new CloudflareAiException("Cloudflare Workers AI returned an empty response");
+		}
+		if (!response.success()) {
+			throw new CloudflareAiException("Cloudflare Workers AI reported an unsuccessful response");
+		}
+		if (response.result() == null) {
+			throw new CloudflareAiException("Cloudflare Workers AI response lacked a result");
 		}
 		return response;
 	}
