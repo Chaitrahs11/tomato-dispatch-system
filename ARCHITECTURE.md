@@ -1,10 +1,11 @@
 # Architecture
 
-This document includes both the current database foundation and the proposed
-application design. JWT verification, role-based authorization and JPA
-mappings for users, restaurants and riders are in place. The gated evaluation
-actor endpoint, orders, payment webhook, rider locations, offers, dispatch
-worker, SSE tracking and grounded support endpoints are implemented.
+This document describes the current implementation and its remaining gaps.
+JWT verification, role-based authorization, order and payment APIs, rider
+location ingestion, offers, the PostgreSQL dispatch worker and SSE live
+tracking are implemented. The ETA is a straight-line estimate, not route-aware.
+Support can optionally use Cloudflare Workers AI function calling; if it is
+unconfigured or unavailable, deterministic database-grounded answers are used.
 
 ## Code structure
 
@@ -52,38 +53,31 @@ assignments.
 | Dispatch offers | Order, rider, round, status and expiry of each offer. |
 | Dispatch jobs | Durable work and scheduling information for dispatch and retries. |
 
-Flyway creates the initial tables and database constraints at startup.
-The application logic that uses them is still planned.
+Flyway creates the tables and database constraints at startup. The API and
+worker use these tables; the sections below distinguish current behavior from
+remaining design and verification work.
 
 ## Important design decisions
 
-- **Assignment safety:** an acceptance transaction will lock the order and
-  rider records, recheck the offer and its expiry, and assign only if the
-  order is unassigned and the rider has capacity. All paths that change
-  capacity must follow the same locking rules. Capacity is consumed on
-  acceptance, not when an offer is sent, and is released on completion or
-  cancellation when an assignment ends.
-- **Job processing:** workers will claim due jobs using database transactions
-  and `FOR UPDATE SKIP LOCKED`. Claims need a recovery mechanism for worker
-  crashes; jobs must remain safe to retry.
-- **Offer expiry:** the worker will schedule retries after 30 seconds; the
-  acceptance transaction must independently reject an expired offer even if
-  the worker has not processed it yet.
-- **Dispatch rounds:** offer the nearest eligible rider who has not yet been
-  offered the order in the current round. Skip riders who are offline or at
-  capacity and recheck eligibility before each offer. A rider who explicitly
-  declines must not be offered the same order again. A rider whose offer timed
-  out may be retried in a later round, after other eligible riders have been
-  tried and a configurable delay has elapsed. Prioritize newly eligible riders
-  who have never received the order over retrying timed-out riders. Stop at a
-  configured limit and mark the order for manual intervention. This respects
-  an explicit refusal while allowing for missed notifications.
-
-  The database enforces one offer per order, rider and round, but does not
-  prevent a declined rider from receiving an offer in a later round. The worker
-  must enforce that rule across rounds. The worker, decline handling, retry
-  limits and manual-intervention workflow are not implemented yet. A decline
-  endpoint would be an extension to the brief's required API.
+- **Assignment safety:** acceptance locks the order and rider, checks that
+  the offer is current, the order is READY/unassigned, and capacity remains.
+  The order stays READY when assigned and advances to PICKED_UP and DELIVERED
+  through the rider status endpoint. Capacity is released on delivery or
+  cancellation.
+- **Job processing:** the worker claims due jobs with transactions and
+  `FOR UPDATE SKIP LOCKED`. Offer and job updates commit atomically. An
+  unexpected processing error is no longer swallowed; the transaction rolls
+  back and the scheduler logs it, allowing the pending job to be retried.
+  Each scheduler cycle processes up to 25 jobs, each in its own transaction.
+- **Offer expiry and retries:** offers expire after 30 seconds by default.
+  A timed-out rider is retried only after all nearby, currently eligible riders
+  with no prior offer have been tried. Declined riders are excluded. The retry
+  delay defaults to 30 seconds and the maximum is 10 offers per order; both are
+  configurable with `TOMATO_DISPATCH_RETRY_DELAY_SECONDS` and
+  `TOMATO_DISPATCH_MAX_OFFERS_PER_ORDER`. The unique insert uses
+  `ON CONFLICT DO NOTHING` so a concurrent/duplicate offer does not abort the
+  PostgreSQL transaction. Exhausted jobs are marked FAILED; an operator-facing
+  manual-intervention workflow is still needed.
 - **Payments:** verify the signature against the raw request body, check
   timestamp freshness, and record event IDs transactionally. A valid duplicate
   must not apply payment twice; reject a reused event ID with a different
@@ -95,14 +89,24 @@ The application logic that uses them is still planned.
 - **Locations:** Redis GEO supports nearby searches; a separate last-seen time
   is needed to exclude riders silent for 60 seconds. Redis data is not used to
   enforce capacity.
-- **Tracking:** SSE will send authorized customers order status, location and
-  an estimated arrival time. ETA is an estimate, not a guaranteed arrival.
-- **Support:** tool calls must retrieve authorized order data; if information
-  is unavailable, the response must say so instead of inventing details.
+- **Tracking:** the authorized SSE endpoint sends an initial snapshot, order
+  status changes, fresh rider-location updates and 15-second heartbeat
+  comments. Browser reconnects receive a new current snapshot; historical
+  replay via event IDs is not implemented. ETA is a straight-line distance
+  divided by a configurable assumed average speed, not a road-route estimate.
+- **Support:** the application authorizes access before answering. Optional
+  Cloudflare Workers AI receives only a normalized question category and
+  minimal order facts (status, payment status, rider-assignment flag and delay
+  reason), never the raw question, order ID, name, address or coordinates. The
+  model is asked to use the allow-listed order-facts tool; provider errors or
+  missing credentials fall back to deterministic database-grounded answers.
+  Configure `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to enable it.
 
 The design favors transactional correctness and a simple single deployment.
 Redis and PostgreSQL add operational dependencies, and SSE event delivery
 would need shared messaging if the application is scaled to multiple instances.
 Versioned database migrations and an event-history table are included.
-Consistent API error handling, writing event history and concurrent dispatch
-integration tests are still planned.
+Order idempotency and webhook deduplication use conflict-safe database inserts,
+but concurrent integration tests are still needed. Consistent API error
+handling, writing event history, and concurrent dispatch/capacity integration
+tests are still planned.

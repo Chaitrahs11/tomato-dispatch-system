@@ -11,6 +11,7 @@ import java.util.UUID;
 
 import com.tomato.dispatch.model.UserRole;
 import com.tomato.dispatch.service.JwtTokenService;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,6 +38,9 @@ class RiderDispatchIntegrationTests {
 
 	@Autowired
 	private StringRedisTemplate redis;
+
+	@Autowired
+	private EntityManager entityManager;
 
 	private UUID riderId;
 	private UUID customerId;
@@ -92,8 +96,21 @@ class RiderDispatchIntegrationTests {
 				"SELECT active_assignments FROM riders WHERE id = ?", Integer.class, riderId));
 		assertEquals(riderId, jdbc.queryForObject(
 				"SELECT rider_id FROM orders WHERE id = ?", UUID.class, orderId));
-		assertEquals("ACCEPTED", jdbc.queryForObject(
+		assertEquals("READY", jdbc.queryForObject(
 				"SELECT status FROM orders WHERE id = ?", String.class, orderId));
+
+		mvc.perform(post("/api/orders/" + orderId + "/status")
+						.header("Authorization", "Bearer " + riderToken)
+						.contentType("application/json")
+						.content("{\"status\":\"PICKED_UP\"}"))
+				.andExpect(status().isOk());
+		mvc.perform(post("/api/orders/" + orderId + "/status")
+						.header("Authorization", "Bearer " + riderToken)
+						.contentType("application/json")
+						.content("{\"status\":\"DELIVERED\"}"))
+				.andExpect(status().isOk());
+		assertEquals(0, jdbc.queryForObject(
+				"SELECT active_assignments FROM riders WHERE id = ?", Integer.class, riderId));
 	}
 
 	@Test
@@ -109,5 +126,50 @@ class RiderDispatchIntegrationTests {
 		mvc.perform(post("/api/riders/" + riderId + "/offers/" + offerId + "/accept")
 						.header("Authorization", "Bearer " + riderToken))
 				.andExpect(status().isConflict());
+	}
+
+	@Test
+	void rejectsExpiredOfferWithoutAssigningRider() throws Exception {
+		UUID offerId = UUID.randomUUID();
+		jdbc.update("""
+				INSERT INTO dispatch_offers (id, order_id, rider_id, status, created_at, expires_at)
+				VALUES (?, ?, ?, 'PENDING', CURRENT_TIMESTAMP - INTERVAL '31 seconds',
+					CURRENT_TIMESTAMP - INTERVAL '1 second')
+				""", offerId, orderId, riderId);
+		String riderToken = tokens.issue(riderId, UserRole.RIDER);
+		mvc.perform(post("/api/riders/" + riderId + "/offers/" + offerId + "/accept")
+						.header("Authorization", "Bearer " + riderToken))
+				.andExpect(status().isConflict())
+				.andExpect(jsonPath("$.error.code").value("OFFER_EXPIRED"));
+		assertEquals(0, jdbc.queryForObject(
+				"SELECT active_assignments FROM riders WHERE id = ?", Integer.class, riderId));
+		assertEquals(0, jdbc.queryForObject(
+				"SELECT COUNT(*) FROM orders WHERE id = ? AND rider_id IS NOT NULL", Integer.class, orderId));
+	}
+
+	@Test
+	void releasesRiderCapacityWhenCustomerCancelsAssignedOrder() throws Exception {
+		UUID offerId = UUID.randomUUID();
+		jdbc.update("""
+				INSERT INTO dispatch_offers (id, order_id, rider_id, status, expires_at)
+				VALUES (?, ?, ?, 'PENDING', CURRENT_TIMESTAMP + INTERVAL '30 seconds')
+				""", offerId, orderId, riderId);
+		String riderToken = tokens.issue(riderId, UserRole.RIDER);
+		mvc.perform(post("/api/riders/" + riderId + "/offers/" + offerId + "/accept")
+						.header("Authorization", "Bearer " + riderToken))
+				.andExpect(status().isOk());
+
+		String customerToken = tokens.issue(customerId, UserRole.CUSTOMER);
+		mvc.perform(post("/api/orders/" + orderId + "/status")
+						.header("Authorization", "Bearer " + customerToken)
+						.contentType("application/json")
+						.content("{\"status\":\"CANCELLED\"}"))
+				.andExpect(status().isOk());
+
+		entityManager.flush();
+		assertEquals(0, jdbc.queryForObject(
+				"SELECT active_assignments FROM riders WHERE id = ?", Integer.class, riderId));
+		assertEquals("CANCELLED", jdbc.queryForObject(
+				"SELECT status FROM orders WHERE id = ?", String.class, orderId));
 	}
 }

@@ -1,8 +1,10 @@
 package com.tomato.dispatch.repository;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
+import org.springframework.data.geo.Point;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Repository;
@@ -43,6 +45,19 @@ public class RiderLocationStore {
 		}
 	}
 
+	public Optional<RiderPosition> freshPosition(UUID riderId) {
+		Double lastSeen = redis.opsForZSet().score(LAST_SEEN_KEY, riderId.toString());
+		if (lastSeen == null || lastSeen < System.currentTimeMillis() - 60_000) {
+			return Optional.empty();
+		}
+		List<Point> points = redis.opsForGeo().position(GEO_KEY, riderId.toString());
+		if (points == null || points.isEmpty() || points.get(0) == null) {
+			return Optional.empty();
+		}
+		Point point = points.get(0);
+		return Optional.of(new RiderPosition(point.getY(), point.getX()));
+	}
+
 	public List<UUID> nearby(double latitude, double longitude, double radiusKm) {
 		@SuppressWarnings("unchecked")
 		List<Object> result = redis.execute(NEARBY_SCRIPT, List.of(GEO_KEY),
@@ -51,18 +66,16 @@ public class RiderLocationStore {
 			return List.of();
 		}
 		java.util.LinkedHashMap<UUID, Double> ordered = new java.util.LinkedHashMap<>();
-		for (int i = 0; i + 1 < result.size(); i += 2) {
-			Object member = result.get(i);
-			Object distance = result.get(i + 1);
-			if (member == null) {
-				continue;
+		if (!result.isEmpty() && result.get(0) instanceof List<?>) {
+			for (Object item : result) {
+				if (item instanceof List<?> pair && pair.size() >= 2) {
+					addNearby(ordered, pair.get(0), pair.get(1));
+				}
 			}
-			try {
-				UUID riderId = UUID.fromString(member.toString());
-				double km = Double.parseDouble(distance.toString());
-				ordered.put(riderId, km);
-			}
-			catch (RuntimeException ignored) {
+		}
+		else {
+			for (int i = 0; i + 1 < result.size(); i += 2) {
+				addNearby(ordered, result.get(i), result.get(i + 1));
 			}
 		}
 		long cutoff = System.currentTimeMillis() - 60_000;
@@ -70,5 +83,21 @@ public class RiderLocationStore {
 			Double lastSeen = redis.opsForZSet().score(LAST_SEEN_KEY, riderId.toString());
 			return lastSeen != null && lastSeen >= cutoff;
 		}).toList();
+	}
+
+	private static void addNearby(java.util.Map<UUID, Double> ordered, Object member, Object distance) {
+		if (member == null || distance == null) {
+			return;
+		}
+		try {
+			UUID riderId = UUID.fromString(member.toString());
+			double km = Double.parseDouble(distance.toString());
+			ordered.put(riderId, km);
+		}
+		catch (IllegalArgumentException ignored) {
+		}
+	}
+
+	public record RiderPosition(double latitude, double longitude) {
 	}
 }

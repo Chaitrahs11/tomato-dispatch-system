@@ -11,11 +11,13 @@ import javax.crypto.spec.SecretKeySpec;
 
 import com.tomato.dispatch.dto.PaymentWebhookRequest;
 import com.tomato.dispatch.entity.PaymentEvent;
+import com.tomato.dispatch.model.OrderStatus;
+import com.tomato.dispatch.model.PaymentStatus;
 import com.tomato.dispatch.repository.OrderRepository;
 import com.tomato.dispatch.repository.PaymentEventRepository;
 
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
@@ -26,13 +28,18 @@ public class PaymentService {
 	private final ObjectMapper mapper;
 	private final OrderRepository orders;
 	private final PaymentEventRepository events;
+	private final JdbcTemplate jdbc;
+	private final TrackingService tracking;
 	private final String secret;
 
 	public PaymentService(ObjectMapper mapper, OrderRepository orders, PaymentEventRepository events,
+			JdbcTemplate jdbc, TrackingService tracking,
 			@Value("${TOMATO_PAYMENT_WEBHOOK_SECRET:whsec_aiopen_r2_test}") String secret) {
 		this.mapper = mapper;
 		this.orders = orders;
 		this.events = events;
+		this.jdbc = jdbc;
+		this.tracking = tracking;
 		this.secret = secret;
 	}
 
@@ -66,23 +73,41 @@ public class PaymentService {
 			return;
 		}
 
-		var order = orders.findById(request.data().orderId())
+		var order = orders.findByIdForUpdate(request.data().orderId())
 				.orElseThrow(() -> new ApiConflictException("ORDER_NOT_FOUND", "Order was not found"));
 		if (order.getTotal().compareTo(request.data().amount()) != 0) {
 			throw new ApiConflictException("PAYMENT_AMOUNT_MISMATCH",
 					"Payment amount does not match the order total");
 		}
 
-		order.markPaymentSucceeded();
-		order.acceptAfterPayment();
-		orders.save(order);
-		try {
-			events.saveAndFlush(new PaymentEvent(request.id(), order.getId(),
-					request.data().amount(), payloadHash));
+		int inserted = jdbc.update("""
+				INSERT INTO payment_events (event_id, order_id, amount, payload_hash, processed_at)
+				VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+				ON CONFLICT (event_id) DO NOTHING
+				""", request.id(), order.getId(), request.data().amount(), payloadHash);
+		if (inserted == 0) {
+			validateDuplicate(request, payloadHash);
+			return;
 		}
-		catch (DataIntegrityViolationException ex) {
-			throw new ApiConflictException("WEBHOOK_CONFLICT",
-					"A webhook event was processed concurrently");
+
+		if (order.getPaymentStatus() == PaymentStatus.PENDING) {
+			order.markPaymentSucceeded();
+			if (order.getStatus() == OrderStatus.PLACED) {
+				order.acceptAfterPayment();
+			}
+			orders.save(order);
+			orders.flush();
+			tracking.publishAfterCommit(order.getId(), "status");
+		}
+	}
+
+	private void validateDuplicate(PaymentWebhookRequest request, String payloadHash) {
+		PaymentEvent event = events.findById(request.id())
+				.orElseThrow(() -> new IllegalStateException("Conflicting payment event was not found"));
+		if (!event.getPayloadHash().equals(payloadHash)
+				|| !event.getOrderId().equals(request.data().orderId())
+				|| event.getAmount().compareTo(request.data().amount()) != 0) {
+			throw new ApiConflictException("WEBHOOK_CONFLICT", "Webhook event conflicts with prior processing");
 		}
 	}
 

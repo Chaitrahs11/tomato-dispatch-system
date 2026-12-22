@@ -16,7 +16,6 @@ import com.tomato.dispatch.repository.OrderIdempotencyRepository;
 import com.tomato.dispatch.repository.OrderRepository;
 import com.tomato.dispatch.repository.RestaurantRepository;
 
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
@@ -29,13 +28,15 @@ public class OrderService {
 	private final OrderIdempotencyRepository idempotency;
 	private final RestaurantRepository restaurants;
 	private final JdbcTemplate jdbc;
+	private final TrackingService tracking;
 
 	public OrderService(OrderRepository orders, OrderIdempotencyRepository idempotency,
-			RestaurantRepository restaurants, JdbcTemplate jdbc) {
+			RestaurantRepository restaurants, JdbcTemplate jdbc, TrackingService tracking) {
 		this.orders = orders;
 		this.idempotency = idempotency;
 		this.restaurants = restaurants;
 		this.jdbc = jdbc;
+		this.tracking = tracking;
 	}
 
 	@Transactional
@@ -62,24 +63,31 @@ public class OrderService {
 
 		Order order = new Order(customerId, request.restaurantId(), request.total(),
 				request.resolvedLatitude(), request.resolvedLongitude());
-		order = orders.save(order);
-		try {
-			idempotency.saveAndFlush(new OrderIdempotency(customerId, idempotencyKey, hash, order.getId()));
-		}
-		catch (DataIntegrityViolationException ex) {
-			var winner = idempotency.findById(key).orElseThrow(() -> ex);
+		order = orders.saveAndFlush(order);
+		int inserted = jdbc.update("""
+				INSERT INTO order_idempotency
+					(customer_id, idempotency_key, request_hash, order_id, created_at)
+				VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+				ON CONFLICT (customer_id, idempotency_key) DO NOTHING
+				""", customerId, idempotencyKey, hash, order.getId());
+		if (inserted == 0) {
+			var winner = idempotency.findById(key)
+					.orElseThrow(() -> new IllegalStateException("Conflicting idempotency record was not found"));
+			orders.delete(order);
+			orders.flush();
 			if (!winner.getRequestHash().equals(hash)) {
 				throw new ApiConflictException("IDEMPOTENCY_CONFLICT",
 						"Idempotency key was already used with a different request");
 			}
-			return OrderResponse.from(orders.findById(winner.getOrderId()).orElseThrow(() -> ex));
+			return OrderResponse.from(orders.findById(winner.getOrderId())
+					.orElseThrow(() -> new ApiConflictException("ORDER_NOT_FOUND", "Original order was not found")));
 		}
 		return OrderResponse.from(order);
 	}
 
 	@Transactional
 	public OrderResponse updateStatus(Jwt jwt, UUID orderId, OrderStatus next) {
-		Order order = orders.findById(orderId)
+		Order order = orders.findByIdForUpdate(orderId)
 				.orElseThrow(() -> new ApiConflictException("ORDER_NOT_FOUND", "Order was not found"));
 		UUID actorId = UUID.fromString(jwt.getSubject());
 		UserRole role = role(jwt);
@@ -95,17 +103,33 @@ public class OrderService {
 		if (!authorized) {
 			throw new ApiConflictException("FORBIDDEN", "Role is not allowed to perform this transition");
 		}
-		if (next == OrderStatus.ACCEPTED) {
-			order.acceptAfterPayment();
-		}
-		else if (!order.transitionTo(next)) {
+		if (!order.transitionTo(next)) {
 			throw new ApiConflictException("ILLEGAL_TRANSITION",
 					"Transition " + order.getStatus() + " to " + next + " is not allowed");
+		}
+		if ((next == OrderStatus.DELIVERED || next == OrderStatus.CANCELLED)
+				&& order.getRiderId() != null) {
+			int released = jdbc.update("""
+					UPDATE riders SET active_assignments = active_assignments - 1
+					WHERE id = ? AND active_assignments > 0
+					""", order.getRiderId());
+			if (released != 1) {
+				throw new IllegalStateException("Rider assignment count is inconsistent for order " + orderId);
+			}
 		}
 		orders.save(order);
 		if (next == OrderStatus.READY) {
 			jdbcTemplateUpdateDispatchJob(order.getId());
 		}
+		else if (next == OrderStatus.CANCELLED) {
+			jdbc.update("UPDATE dispatch_offers SET status = 'CANCELLED' "
+					+ "WHERE order_id = ? AND status = 'PENDING'", orderId);
+			jdbc.update("""
+					UPDATE dispatch_jobs SET status = 'COMPLETED', lease_until = NULL, lease_token = NULL
+					WHERE order_id = ?
+					""", orderId);
+		}
+		tracking.publishAfterCommit(orderId, "status");
 		return OrderResponse.from(order);
 	}
 

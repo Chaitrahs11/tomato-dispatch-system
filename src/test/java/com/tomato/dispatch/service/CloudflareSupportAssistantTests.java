@@ -1,0 +1,86 @@
+package com.tomato.dispatch.service;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClient;
+
+class CloudflareSupportAssistantTests {
+
+	private MockRestServiceServer server;
+	private CloudflareSupportAssistant assistant;
+	private final SupportOrderFacts facts = new SupportOrderFacts("READY", "SUCCEEDED", false, "AWAITING_RIDER");
+
+	@BeforeEach
+	void setup() {
+		RestClient.Builder builder = RestClient.builder();
+		server = MockRestServiceServer.bindTo(builder).build();
+		assistant = new CloudflareSupportAssistant(builder.build(), "test-account", "test-token", "test-model");
+	}
+
+	@Test
+	void callsOnlyAllowedToolAndSendsMinimalFacts() {
+		server.expect(jsonPath("$.messages[1].content").value(
+						"Request category: ORDER_STATUS. Call get_authorized_order_facts before answering."))
+				.andExpect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"tool_calls":[{"id":"call-1","type":"function",
+						  "function":{"name":"get_authorized_order_facts","arguments":{}}}]}}
+						""", MediaType.APPLICATION_JSON));
+		server.expect(jsonPath("$.messages[3].tool_call_id").value("call-1"))
+				.andExpect(content().string(org.hamcrest.Matchers.containsString("Order status: READY")))
+				.andExpect(content().string(org.hamcrest.Matchers.not(
+						org.hamcrest.Matchers.containsString("order_id"))))
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"response":"Your order is ready."}}
+						""", MediaType.APPLICATION_JSON));
+
+		var answer = assistant.answer("ORDER_STATUS", () -> facts);
+		assertTrue(answer.isPresent());
+		assertEquals("Your order is ready.", answer.orElseThrow().text());
+		assertEquals(facts, answer.orElseThrow().facts());
+		server.verify();
+	}
+
+	@Test
+	void refusesUnexpectedToolAndFallsBackOnProviderFailure() {
+		server.expect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"tool_calls":[{"id":"call-1","type":"function",
+						  "function":{"name":"other_tool","arguments":{}}}]}}
+						""", MediaType.APPLICATION_JSON));
+		AtomicInteger calls = new AtomicInteger();
+		assertTrue(assistant.answer("GENERAL", () -> {
+			calls.incrementAndGet();
+			return facts;
+		}).isEmpty());
+		assertEquals(0, calls.get());
+		server.verify();
+
+		server.reset();
+		server.expect(jsonPath("$.messages[1].content").exists())
+				.andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS));
+		assertTrue(assistant.answer("GENERAL", () -> facts).isEmpty());
+		server.verify();
+	}
+
+	@Test
+	void doesNotCallProviderWithoutCredentials() {
+		CloudflareSupportAssistant unconfigured =
+				new CloudflareSupportAssistant(RestClient.create(), "", "", "test-model");
+		assertFalse(unconfigured.isConfigured());
+		assertTrue(unconfigured.answer("GENERAL", () -> facts).isEmpty());
+	}
+}

@@ -57,7 +57,8 @@ class SupportIntegrationTests {
 						.contentType("application/json")
 						.content("{\"orderId\":\"" + orderId + "\",\"question\":\"where is my order?\"}"))
 				.andExpect(status().isOk())
-				.andExpect(jsonPath("$.answer").value("Your order is ready and is awaiting rider dispatch."));
+				.andExpect(jsonPath("$.answer").value("Your order is ready and is awaiting rider dispatch."))
+				.andExpect(jsonPath("$.answerSource").value("RULE_BASED"));
 	}
 
 	@Test
@@ -70,5 +71,22 @@ class SupportIntegrationTests {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.delayReason").value("AWAITING_RIDER"))
 				.andExpect(jsonPath("$.data.status").value("READY"));
+	}
+
+	@Test
+	void reportsAssignedRiderInsteadOfClaimingOrderAwaitsDispatch() throws Exception {
+		UUID riderId = UUID.randomUUID();
+		jdbc.update("INSERT INTO app_users (id, role) VALUES (?, 'RIDER')", riderId);
+		jdbc.update("INSERT INTO riders (id, capacity) VALUES (?, 2)", riderId);
+		jdbc.update("UPDATE orders SET rider_id = ? WHERE id = ?", riderId, orderId);
+		String token = tokens.issue(customerId, UserRole.CUSTOMER);
+		mvc.perform(post("/api/support/ask")
+						.header("Authorization", "Bearer " + token)
+						.contentType("application/json")
+						.content("{\"orderId\":\"" + orderId + "\",\"question\":\"where is my order?\"}"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.answer").value("Your order is ready and a rider has been assigned."))
+				.andExpect(jsonPath("$.delayReason").value("AWAITING_PICKUP"))
+				.andExpect(jsonPath("$.data.rider_assigned").value(true));
 	}
 }

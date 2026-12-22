@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.UUID;
 
+import com.jayway.jsonpath.JsonPath;
 import com.tomato.dispatch.model.UserRole;
 import com.tomato.dispatch.service.JwtTokenService;
 import org.junit.jupiter.api.BeforeEach;
@@ -68,7 +69,7 @@ class OrderApiIntegrationTests {
 						.contentType("application/json")
 						.content(body))
 				.andExpect(status().isOk())
-				.andExpect(jsonPath("$.id").exists());
+				.andExpect(jsonPath("$.id").value((String) JsonPath.read(first, "$.id")));
 		assertEquals(1, jdbc.queryForObject(
 				"SELECT COUNT(*) FROM orders WHERE customer_id = ?", Integer.class, customerId));
 	}
@@ -94,5 +95,42 @@ class OrderApiIntegrationTests {
 								""".formatted(restaurantId)))
 				.andExpect(status().isConflict())
 				.andExpect(jsonPath("$.error.code").value("IDEMPOTENCY_CONFLICT"));
+	}
+
+	@Test
+	void rejectsRestaurantAcceptanceBeforePayment() throws Exception {
+		String customer = tokens.issue(customerId, UserRole.CUSTOMER);
+		String restaurant = tokens.issue(restaurantId, UserRole.RESTAURANT);
+		String response = mvc.perform(post("/api/orders")
+						.header("Authorization", "Bearer " + customer)
+						.header("Idempotency-Key", "unpaid-order")
+						.contentType("application/json")
+						.content("""
+								{"restaurantId":"%s","destination":{"lat":12.98,"lng":77.60},"total":49.50}
+								""".formatted(restaurantId)))
+				.andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+		String orderId = JsonPath.read(response, "$.id");
+		mvc.perform(post("/api/orders/" + orderId + "/status")
+						.header("Authorization", "Bearer " + restaurant)
+						.contentType("application/json").content("{\"status\":\"ACCEPTED\"}"))
+				.andExpect(status().isConflict())
+				.andExpect(jsonPath("$.error.code").value("ILLEGAL_TRANSITION"));
+	}
+
+	@Test
+	void deniesAnotherCustomerAccessToOrder() throws Exception {
+		String customer = tokens.issue(customerId, UserRole.CUSTOMER);
+		String response = mvc.perform(post("/api/orders")
+						.header("Authorization", "Bearer " + customer)
+						.header("Idempotency-Key", "private-order")
+						.contentType("application/json")
+						.content("""
+								{"restaurantId":"%s","destination":{"lat":12.98,"lng":77.60},"total":49.50}
+								""".formatted(restaurantId)))
+				.andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+		String orderId = JsonPath.read(response, "$.id");
+		String otherCustomer = tokens.issue(UUID.randomUUID(), UserRole.CUSTOMER);
+		mvc.perform(get("/api/orders/" + orderId).header("Authorization", "Bearer " + otherCustomer))
+				.andExpect(status().isForbidden());
 	}
 }

@@ -19,10 +19,12 @@ public class RiderDispatchService {
 
 	private final JdbcTemplate jdbc;
 	private final RiderLocationStore locations;
+	private final TrackingService tracking;
 
-	public RiderDispatchService(JdbcTemplate jdbc, RiderLocationStore locations) {
+	public RiderDispatchService(JdbcTemplate jdbc, RiderLocationStore locations, TrackingService tracking) {
 		this.jdbc = jdbc;
 		this.locations = locations;
+		this.tracking = tracking;
 	}
 
 	public void updateLocation(Jwt jwt, UUID riderId, double latitude, double longitude) {
@@ -32,6 +34,10 @@ public class RiderDispatchService {
 			throw new ApiConflictException("RIDER_NOT_FOUND", "Rider was not found");
 		}
 		locations.save(riderId, latitude, longitude);
+		List<UUID> orderIds = jdbc.query("""
+				SELECT id FROM orders WHERE rider_id = ? AND status IN ('READY', 'PICKED_UP')
+				""", (rs, row) -> rs.getObject("id", UUID.class), riderId);
+		orderIds.forEach(orderId -> tracking.publishAfterCommit(orderId, "location"));
 	}
 
 	public RiderOfferResponse offers(Jwt jwt, UUID riderId) {
@@ -48,6 +54,11 @@ public class RiderDispatchService {
 	@Transactional
 	public void accept(Jwt jwt, UUID riderId, UUID offerId) {
 		requireRider(jwt, riderId);
+		UUID orderId = jdbc.queryForObject(
+				"SELECT order_id FROM dispatch_offers WHERE id = ?", UUID.class, offerId);
+		var order = jdbc.queryForMap("""
+				SELECT status, payment_status, rider_id FROM orders WHERE id = ? FOR UPDATE
+				""", orderId);
 		var offer = jdbc.queryForObject("""
 				SELECT order_id, rider_id, status, expires_at
 				FROM dispatch_offers
@@ -61,8 +72,14 @@ public class RiderDispatchService {
 			throw new ApiConflictException("OFFER_NOT_ACTIVE", "Offer is not active");
 		}
 		if (offer.expiresAt().isBefore(Instant.now()) || offer.expiresAt().equals(Instant.now())) {
-			jdbc.update("UPDATE dispatch_offers SET status = 'EXPIRED' WHERE id = ?", offerId);
 			throw new ApiConflictException("OFFER_EXPIRED", "Offer expired");
+		}
+
+		if (!"READY".equals(order.get("status"))) {
+			throw new ApiConflictException("ORDER_NOT_DISPATCHABLE", "Order is no longer dispatchable");
+		}
+		if (!"SUCCEEDED".equals(order.get("payment_status")) || order.get("rider_id") != null) {
+			throw new ApiConflictException("OFFER_NOT_ACTIVE", "Order is already assigned or unpaid");
 		}
 
 		var rider = jdbc.queryForObject("""
@@ -72,23 +89,13 @@ public class RiderDispatchService {
 		if (rider.activeAssignments() >= rider.capacity()) {
 			throw new ApiConflictException("RIDER_AT_CAPACITY", "Rider has no available capacity");
 		}
-		var order = jdbc.queryForMap("""
-				SELECT status, payment_status, rider_id FROM orders WHERE id = ? FOR UPDATE
-				""", offer.orderId());
-		if (!"READY".equals(order.get("status"))) {
-			throw new ApiConflictException("ORDER_NOT_DISPATCHABLE", "Order is no longer dispatchable");
-		}
-		if (!"SUCCEEDED".equals(order.get("payment_status"))
-				|| order.get("rider_id") != null) {
-			throw new ApiConflictException("OFFER_NOT_ACTIVE", "Order is already assigned or unpaid");
-		}
-
 		jdbc.update("UPDATE dispatch_offers SET status = 'ACCEPTED' WHERE id = ?", offerId);
 		jdbc.update("UPDATE riders SET active_assignments = active_assignments + 1 WHERE id = ?", riderId);
-		jdbc.update("UPDATE orders SET rider_id = ?, status = 'ACCEPTED', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-				riderId, offer.orderId());
+		jdbc.update("UPDATE orders SET rider_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+				riderId, orderId);
 		jdbc.update("UPDATE dispatch_jobs SET status = 'COMPLETED', lease_until = NULL, lease_token = NULL "
 				+ "WHERE order_id = ?", offer.orderId());
+		tracking.publishAfterCommit(orderId, "status");
 	}
 
 	@Transactional
@@ -107,7 +114,6 @@ public class RiderDispatchService {
 			throw new ApiConflictException("OFFER_NOT_ACTIVE", "Offer is not active");
 		}
 		if (offer.expiresAt().isBefore(Instant.now())) {
-			jdbc.update("UPDATE dispatch_offers SET status = 'EXPIRED' WHERE id = ?", offerId);
 			throw new ApiConflictException("OFFER_EXPIRED", "Offer expired");
 		}
 		jdbc.update("UPDATE dispatch_offers SET status = 'REJECTED' WHERE id = ?", offerId);
