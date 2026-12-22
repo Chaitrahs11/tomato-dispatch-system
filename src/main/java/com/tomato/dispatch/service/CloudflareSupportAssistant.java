@@ -67,7 +67,8 @@ public class CloudflareSupportAssistant {
 					Map.of("role", "user", "content",
 							"Request category: " + intent
 									+ ". Call get_authorized_order_facts before answering."));
-			ApiResponse toolResponse = request(Map.of("messages", messages, "tools", List.of(orderFactsTool())));
+			ApiResponse toolResponse = request(
+					Map.of("messages", messages, "tools", List.of(orderFactsTool())), "tool request");
 			List<ApiToolCall> toolCalls = toolResponse.result().tool_calls();
 			if (toolCalls == null || toolCalls.isEmpty()) {
 				throw new CloudflareAiException("Model returned no tool calls; "
@@ -97,7 +98,8 @@ public class CloudflareSupportAssistant {
 					Map.of("role", "user", "content",
 							"Request category: " + intent + ". Answer using the authorized order facts."),
 					Map.of("role", "assistant", "tool_calls", List.of(toolCall)),
-					Map.of("role", "tool", "tool_call_id", toolCall.id(), "content", factsMessage))));
+					Map.of("role", "tool", "tool_call_id", toolCall.id(), "content", factsMessage)),
+					"tools", List.of(orderFactsTool())), "answer request");
 			String answer = answerResponse.result() == null ? null : answerResponse.result().response();
 			if (answer == null || answer.isBlank()) {
 				throw new CloudflareAiException("Model returned an empty support answer");
@@ -108,11 +110,6 @@ public class CloudflareSupportAssistant {
 			log.warn("Cloudflare Workers AI failed; using rule-based support answer ({})", ex.getMessage());
 			return Optional.empty();
 		}
-		catch (RestClientResponseException ex) {
-			log.warn("Cloudflare Workers AI failed; using rule-based support answer (HTTP {})",
-					ex.getStatusCode().value());
-			return Optional.empty();
-		}
 		catch (RestClientException ex) {
 			log.warn("Cloudflare Workers AI failed; using rule-based support answer ({})",
 					ex.getClass().getSimpleName());
@@ -120,16 +117,22 @@ public class CloudflareSupportAssistant {
 		}
 	}
 
-	private ApiResponse request(Map<String, Object> body) {
+	private ApiResponse request(Map<String, Object> body, String phase) {
 		URI endpoint = URI.create("https://api.cloudflare.com/client/v4/accounts/"
 				+ accountId + "/ai/run/" + model);
-		ApiResponse response = client.post()
-				.uri(endpoint)
-				.header("Authorization", "Bearer " + apiToken)
-				.contentType(MediaType.APPLICATION_JSON)
-				.body(body)
-				.retrieve()
-				.body(ApiResponse.class);
+		ApiResponse response;
+		try {
+			response = client.post()
+					.uri(endpoint)
+					.header("Authorization", "Bearer " + apiToken)
+					.contentType(MediaType.APPLICATION_JSON)
+					.body(body)
+					.retrieve()
+					.body(ApiResponse.class);
+		}
+		catch (RestClientResponseException ex) {
+			throw new CloudflareAiException(phase + " returned HTTP " + ex.getStatusCode().value());
+		}
 		if (response == null) {
 			throw new CloudflareAiException("Cloudflare Workers AI returned an empty response");
 		}

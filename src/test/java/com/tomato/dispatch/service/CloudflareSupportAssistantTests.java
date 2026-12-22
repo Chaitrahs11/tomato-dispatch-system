@@ -68,6 +68,7 @@ class CloudflareSupportAssistantTests {
 						""", MediaType.APPLICATION_JSON));
 		server.expect(jsonPath("$.messages[2].tool_calls[0].function.arguments").value("{}"))
 				.andExpect(jsonPath("$.messages[3].tool_call_id").value("call-1"))
+				.andExpect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
 				.andExpect(content().string(org.hamcrest.Matchers.containsString("Order status: READY")))
 				.andRespond(withSuccess("""
 						{"success":true,"result":{"choices":[{"message":{"role":"assistant",
@@ -77,6 +78,23 @@ class CloudflareSupportAssistantTests {
 		var answer = assistant.answer("ORDER_STATUS", () -> facts);
 		assertTrue(answer.isPresent());
 		assertEquals("Your order is ready.", answer.orElseThrow().text());
+		server.verify();
+	}
+
+	@Test
+	void logsWhichRequestFailedWithoutLoggingProviderDetails(CapturedOutput output) {
+		server.expect(jsonPath("$.tools[0].function.name").exists())
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"choices":[{"message":{"tool_calls":[
+						  {"id":"call-1","type":"function",
+						  "function":{"name":"get_authorized_order_facts","arguments":"{}"}}]}}]}}
+						""", MediaType.APPLICATION_JSON));
+		server.expect(jsonPath("$.tools[0].function.name").exists())
+				.andRespond(withStatus(HttpStatus.BAD_REQUEST).body("private-provider-details"));
+		assertTrue(assistant.answer("GENERAL", () -> facts).isEmpty());
+		assertTrue(output.getOut().contains("answer request returned HTTP 400"));
+		assertFalse(output.getOut().contains("private-provider-details"));
+		assertFalse(output.getOut().contains("test-token"));
 		server.verify();
 	}
 
