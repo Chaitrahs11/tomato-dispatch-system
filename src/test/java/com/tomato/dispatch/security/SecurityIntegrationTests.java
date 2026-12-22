@@ -50,6 +50,19 @@ class SecurityIntegrationTests {
 	}
 
 	@Test
+	void servesInteractiveDocumentationWithoutAuthentication() throws Exception {
+		HttpResponse<String> docs = get("/docs", null);
+		assertEquals(302, docs.statusCode());
+		assertTrue(docs.headers().firstValue("location").orElse("").contains("/swagger-ui/index.html"));
+		HttpResponse<String> ui = get("/swagger-ui/index.html", null);
+		assertEquals(200, ui.statusCode());
+		assertTrue(ui.body().contains("Swagger UI"));
+		assertEquals(200, get("/swagger-ui/swagger-ui-bundle.js", null).statusCode());
+		assertEquals(200, get("/v3/api-docs", null).statusCode());
+		assertEquals(200, get("/v3/api-docs/swagger-config", null).statusCode());
+	}
+
+	@Test
 	void evaluationHookIsNotPublicWhenDisabled() throws Exception {
 		HttpRequest request = HttpRequest.newBuilder()
 				.uri(URI.create("http://localhost:" + port + "/api/eval/actors"))

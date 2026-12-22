@@ -95,7 +95,8 @@ public class SecurityConfiguration {
 				.csrf(csrf -> csrf.disable())
 				.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
 				.authorizeHttpRequests(auth -> {
-					auth.requestMatchers(HttpMethod.GET, "/docs", "/docs/**", "/v3/api-docs/**").permitAll();
+					auth.requestMatchers(HttpMethod.GET, "/docs", "/docs/**", "/swagger-ui/**",
+							"/v3/api-docs/**").permitAll();
 					if (evalEnabled) {
 						auth.requestMatchers(HttpMethod.POST, "/api/eval/actors").permitAll();
 					}
