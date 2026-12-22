@@ -59,6 +59,26 @@ class CloudflareSupportAssistantTests {
 	}
 
 	@Test
+	void logsOnlyAllowlistedProviderErrorDetails(CapturedOutput output) {
+		server.expect(jsonPath("$.tools[0].function.name").exists())
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"choices":[{"message":{"tool_calls":[
+						  {"id":"call-1","type":"function",
+						  "function":{"name":"get_authorized_order_facts","arguments":"{}"}}]}}]}}
+						""", MediaType.APPLICATION_JSON));
+		server.expect(jsonPath("$.tools[0].function.name").exists())
+				.andRespond(withStatus(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body("""
+						{"errors":[{"code":1234,"message":"Invalid tool_calls: missing content private-secret"}]}
+						"""));
+		assertTrue(assistant.answer("GENERAL", () -> facts).isEmpty());
+		assertTrue(output.getOut().contains("provider codes=[1234]"));
+		assertTrue(output.getOut().contains("recognized terms=[invalid, tool_calls, missing, content]"));
+		assertFalse(output.getOut().contains("private-secret"));
+		assertFalse(output.getOut().contains("test-token"));
+		server.verify();
+	}
+
+	@Test
 	void readsToolCallAndAnswerFromSingleChoice() {
 		server.expect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
 				.andRespond(withSuccess("""

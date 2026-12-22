@@ -1,12 +1,17 @@
 package com.tomato.dispatch.service;
 
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -26,6 +31,12 @@ import tools.jackson.databind.JsonNode;
 public class CloudflareSupportAssistant {
 
 	private static final Logger log = LoggerFactory.getLogger(CloudflareSupportAssistant.class);
+	private static final Set<String> ERROR_TERMS = Set.of(
+			"argument", "arguments", "array", "assistant", "content", "expected", "function",
+			"invalid", "message", "messages", "missing", "model", "must", "null", "object",
+			"required", "role", "string", "tool", "tool_call", "tool_calls", "tool_call_id",
+			"tool_choice", "tools", "unexpected", "unsupported");
+	private static final Pattern ERROR_WORD = Pattern.compile("[a-z_]+");
 	private static final String SYSTEM_PROMPT = """
 			You are a concise order-support assistant. Use only the supplied status, payment status,
 			rider assignment and delay reason. Do not invent a location, ETA, event or cause.
@@ -131,7 +142,8 @@ public class CloudflareSupportAssistant {
 					.body(ApiResponse.class);
 		}
 		catch (RestClientResponseException ex) {
-			throw new CloudflareAiException(phase + " returned HTTP " + ex.getStatusCode().value());
+			throw new CloudflareAiException(phase + " returned HTTP " + ex.getStatusCode().value()
+					+ "; " + safeProviderError(ex));
 		}
 		if (response == null) {
 			throw new CloudflareAiException("Cloudflare Workers AI returned an empty response");
@@ -143,6 +155,40 @@ public class CloudflareSupportAssistant {
 			throw new CloudflareAiException("Cloudflare Workers AI response lacked a result");
 		}
 		return response;
+	}
+
+	private static String safeProviderError(RestClientResponseException ex) {
+		try {
+			ProviderErrorResponse response = ex.getResponseBodyAs(ProviderErrorResponse.class);
+			if (response == null || response.errors() == null) {
+				return "provider error details unavailable";
+			}
+			List<Integer> codes = new ArrayList<>();
+			Set<String> terms = new LinkedHashSet<>();
+			for (ProviderError error : response.errors().stream().limit(5).toList()) {
+				if (error == null) {
+					continue;
+				}
+				if (error.code() != null && error.code() >= 0 && error.code() <= 999999) {
+					codes.add(error.code());
+				}
+				if (error.message() != null) {
+					String message = error.message().substring(0, Math.min(error.message().length(), 4096))
+							.toLowerCase(Locale.ROOT);
+					Matcher matcher = ERROR_WORD.matcher(message);
+					while (matcher.find()) {
+						String word = matcher.group();
+						if (ERROR_TERMS.contains(word)) {
+							terms.add(word);
+						}
+					}
+				}
+			}
+			return "provider codes=" + codes + ", recognized terms=" + terms;
+		}
+		catch (RestClientException | IllegalStateException ex2) {
+			return "provider error details unavailable";
+		}
 	}
 
 	private static Map<String, Object> orderFactsTool() {
@@ -162,6 +208,12 @@ public class CloudflareSupportAssistant {
 	}
 
 	private record ApiResponse(boolean success, ApiResult result) {
+	}
+
+	private record ProviderErrorResponse(List<ProviderError> errors) {
+	}
+
+	private record ProviderError(Integer code, String message) {
 	}
 
 	private static final class ApiResult {
