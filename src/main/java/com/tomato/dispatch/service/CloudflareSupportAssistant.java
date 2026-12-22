@@ -169,6 +169,7 @@ public class CloudflareSupportAssistant {
 
 		private String response;
 		private List<ApiToolCall> toolCalls;
+		private List<ApiChoice> choices;
 		private final Map<String, String> knownExtraFields = new TreeMap<>();
 		private int unknownExtraFields;
 
@@ -182,6 +183,12 @@ public class CloudflareSupportAssistant {
 			this.toolCalls = toolCalls;
 		}
 
+		@JsonProperty("choices")
+		void setChoices(List<ApiChoice> choices) {
+			this.choices = choices;
+			knownExtraFields.put("choices", choices == null ? "NULL" : "ARRAY");
+		}
+
 		@JsonAnySetter
 		void recordExtraField(String name, JsonNode value) {
 			if (KNOWN_FIELDS.contains(name)) {
@@ -193,25 +200,52 @@ public class CloudflareSupportAssistant {
 		}
 
 		String response() {
-			return response;
+			if (response != null && !response.isBlank()) {
+				return response;
+			}
+			ApiMessage message = singleChoiceMessage();
+			return message == null ? response : message.content();
 		}
 
 		List<ApiToolCall> tool_calls() {
-			return toolCalls;
+			if (toolCalls != null && !toolCalls.isEmpty()) {
+				return toolCalls;
+			}
+			ApiMessage message = singleChoiceMessage();
+			return message == null ? toolCalls : message.tool_calls();
+		}
+
+		private ApiMessage singleChoiceMessage() {
+			if (choices == null || choices.size() != 1 || choices.get(0) == null) {
+				return null;
+			}
+			return choices.get(0).message();
 		}
 
 		String safeShape() {
 			String responseState = response == null ? "missing-or-null" : response.isBlank() ? "blank" : "present";
 			String toolCallsState = toolCalls == null ? "missing-or-null" : toolCalls.isEmpty() ? "empty" : "present";
+			ApiMessage message = singleChoiceMessage();
+			String choiceState = choices == null ? "missing-or-null" : choices.size() != 1 ? "not-single"
+					: message == null ? "message-missing-or-null" : "message-present";
+			String choiceToolCallsState = message == null || message.tool_calls() == null ? "missing-or-null"
+					: message.tool_calls().isEmpty() ? "empty" : "present";
 			return "response=" + responseState + ", tool_calls=" + toolCallsState
-					+ ", recognized extra fields=" + knownExtraFields + ", other field count=" + unknownExtraFields;
+					+ ", recognized extra fields=" + knownExtraFields + ", other field count=" + unknownExtraFields
+					+ ", choice=" + choiceState + ", choice tool_calls=" + choiceToolCallsState;
 		}
+	}
+
+	private record ApiChoice(ApiMessage message) {
+	}
+
+	private record ApiMessage(String content, List<ApiToolCall> tool_calls) {
 	}
 
 	private record ApiToolCall(String id, String type, ApiToolFunction function) {
 	}
 
-	private record ApiToolFunction(String name, Map<String, Object> arguments) {
+	private record ApiToolFunction(String name, JsonNode arguments) {
 	}
 
 	private static final class CloudflareAiException extends RuntimeException {

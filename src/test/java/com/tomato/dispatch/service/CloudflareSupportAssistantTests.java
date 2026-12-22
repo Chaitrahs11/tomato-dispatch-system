@@ -59,6 +59,64 @@ class CloudflareSupportAssistantTests {
 	}
 
 	@Test
+	void readsToolCallAndAnswerFromSingleChoice() {
+		server.expect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"choices":[{"message":{"role":"assistant",
+						  "content":null,"tool_calls":[{"id":"call-1","type":"function",
+						  "function":{"name":"get_authorized_order_facts","arguments":"{}"}}]}}]}}
+						""", MediaType.APPLICATION_JSON));
+		server.expect(jsonPath("$.messages[2].tool_calls[0].function.arguments").value("{}"))
+				.andExpect(jsonPath("$.messages[3].tool_call_id").value("call-1"))
+				.andExpect(content().string(org.hamcrest.Matchers.containsString("Order status: READY")))
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"choices":[{"message":{"role":"assistant",
+						  "content":"Your order is ready."}}]}}
+						""", MediaType.APPLICATION_JSON));
+
+		var answer = assistant.answer("ORDER_STATUS", () -> facts);
+		assertTrue(answer.isPresent());
+		assertEquals("Your order is ready.", answer.orElseThrow().text());
+		server.verify();
+	}
+
+	@Test
+	void refusesUnexpectedToolInChoice() {
+		server.expect(jsonPath("$.tools[0].function.name").exists())
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"choices":[{"message":{"tool_calls":[
+						  {"id":"call-1","type":"function",
+						  "function":{"name":"other_tool","arguments":"{}"}}]}}]}}
+						""", MediaType.APPLICATION_JSON));
+		AtomicInteger calls = new AtomicInteger();
+		assertTrue(assistant.answer("GENERAL", () -> {
+			calls.incrementAndGet();
+			return facts;
+		}).isEmpty());
+		assertEquals(0, calls.get());
+		server.verify();
+	}
+
+	@Test
+	void rejectsMultipleChoicesInsteadOfChoosingAnAmbiguousToolCall() {
+		server.expect(jsonPath("$.tools[0].function.name").exists())
+				.andRespond(withSuccess("""
+						{"success":true,"result":{"choices":[
+						  {"message":{"tool_calls":[{"id":"call-1","type":"function",
+						    "function":{"name":"get_authorized_order_facts","arguments":"{}"}}]}},
+						  {"message":{"tool_calls":[{"id":"call-2","type":"function",
+						    "function":{"name":"other_tool","arguments":"{}"}}]}}]}}
+						""", MediaType.APPLICATION_JSON));
+		AtomicInteger calls = new AtomicInteger();
+		assertTrue(assistant.answer("GENERAL", () -> {
+			calls.incrementAndGet();
+			return facts;
+		}).isEmpty());
+		assertEquals(0, calls.get());
+		server.verify();
+	}
+
+	@Test
 	void refusesUnexpectedToolAndFallsBackOnProviderFailure() {
 		server.expect(jsonPath("$.tools[0].function.name").value("get_authorized_order_facts"))
 				.andRespond(withSuccess("""
