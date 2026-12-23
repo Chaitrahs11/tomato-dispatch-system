@@ -87,18 +87,9 @@ public class DispatchWorker {
 						SET status = 'PENDING', run_at = ?, lease_until = NULL, lease_token = NULL
 						WHERE id = ?
 						""", java.sql.Timestamp.from(offer.expiresAt()), job.id());
+				return;
 			}
-			else {
-				jdbc.update("UPDATE dispatch_offers SET status = 'EXPIRED' WHERE id = ?", offer.offerId());
-				jdbc.update("""
-						UPDATE dispatch_jobs
-						SET status = 'PENDING',
-							run_at = CURRENT_TIMESTAMP + (? * INTERVAL '1 second'),
-							lease_until = NULL, lease_token = NULL
-						WHERE id = ?
-						""", retryDelaySeconds, job.id());
-			}
-			return;
+			jdbc.update("UPDATE dispatch_offers SET status = 'EXPIRED' WHERE id = ?", offer.offerId());
 		}
 
 		double latitude = ((Number) order.get("latitude")).doubleValue();

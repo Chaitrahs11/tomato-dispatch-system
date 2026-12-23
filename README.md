@@ -1,36 +1,57 @@
-# tomato-dispatch-system
+# Tomato Dispatch System
 
-## Local databases
+A Java and Spring Boot backend for managing orders, payments, rider dispatch,
+live tracking, and customer support.
 
-Docker Desktop and Docker Compose are required. In the project root, create a
-local `.env` file containing `POSTGRES_DB`, `POSTGRES_USER`, and
-`POSTGRES_PASSWORD`. Use a password for local development only. This file is
-ignored by Git; do not commit it or reuse the password for deployment.
+The application uses PostgreSQL for order data and Redis for rider locations.
+Flyway creates or updates the database tables when the application starts.
 
-Start the databases:
+## What the application does
+
+- Creates orders and handles mock payment webhooks.
+- Sends offers to eligible riders and manages order status changes.
+- Streams order and rider-location updates using server-sent events (SSE).
+- Answers support questions using authorized order data.
+- Provides API documentation at `/docs`.
+
+The payment webhook is for the competition's mock payment flow, not a real
+payment gateway. The tracking ETA is a straight-line estimate, not a guarantee.
+Support can use rule-based answers when an AI provider is unavailable.
+Repeated payment events are rejected without applying the payment again.
+
+## Run locally
+
+### Prerequisites
+
+- Java 17 and Maven
+- Docker Desktop with Docker Compose
+
+### 1. Start PostgreSQL and Redis
+
+If you don't already have a `.env` file in the project root, create one:
+
+```properties
+POSTGRES_DB=tomato_dispatch_db
+POSTGRES_USER=<local_username>
+POSTGRES_PASSWORD=<local_password>
+```
+
+Replace the placeholders with local development values. The `.env` file is
+Git-ignored; never commit it or use real credentials in documentation.
 
 ```powershell
 docker compose up -d
 docker compose ps
 ```
 
-PostgreSQL is available on `localhost:5433` and Redis on `localhost:6379`.
-Both services are bound to your computer only. Docker volumes retain their data
-when the containers are stopped. To stop the services without deleting data:
+PostgreSQL runs locally on port `5433`, and Redis on port `6379`. Docker
+volumes retain their data after `docker compose down`. Changing the PostgreSQL
+settings later does not change an already initialized database volume.
 
-```powershell
-docker compose down
-```
+### 2. Configure a JWT secret
 
-PostgreSQL applies the database name, user and password only when its data
-volume is first initialized. Changing `.env` later does not change an existing
-database's credentials.
-
-## Run and test the application
-
-The application also requires `TOMATO_JWT_SECRET`: a base64-encoded random key
-of at least 32 bytes. Generate a development key in your current PowerShell
-session without printing it:
+The app requires `TOMATO_JWT_SECRET`, a base64-encoded random key of at least
+32 decoded bytes. For a temporary local key, run this in PowerShell:
 
 ```powershell
 $bytes = New-Object byte[] 32
@@ -39,141 +60,203 @@ try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
 $env:TOMATO_JWT_SECRET = [Convert]::ToBase64String($bytes)
 ```
 
-This key lasts only for the current terminal session; restarting the terminal
-and generating a new key invalidates previously issued tokens. For a stable
-local key, store a securely generated value in the ignored `.env` file.
+The key lasts for the current terminal session. Changing it invalidates tokens
+issued with the previous key. A stable local key can be stored in `.env`.
 
-With both databases healthy and the key configured, run:
+### 3. Start the app
 
 ```powershell
-mvn test
 mvn spring-boot:run
 ```
 
-Spring Boot reads the local `.env` file for the PostgreSQL settings. The tests
-check connections to both services, so they require the containers to be running.
-Flyway applies versioned database migrations when the application starts.
-The application and tests use UTC as their JVM timezone for consistent database
-connections and timestamps. JWT verification and role-based authorization,
-JPA mappings, the evaluation actor endpoint, order APIs, payment webhook, rider
-offers and the PostgreSQL dispatch worker are implemented. The worker retries timed-out
-offers after other nearby eligible riders have been tried; explicitly declined
-riders are excluded. Dispatch concurrency and recovery still need broader
-integration testing.
+Open [http://localhost:8080/docs](http://localhost:8080/docs). Flyway applies
+the migrations to the configured PostgreSQL database at startup.
 
-The normal test suite includes an order journey, simultaneous order creation
-and offer acceptance, rider capacity, expired offers, payment and tracking
-checks. A separate opt-in local load test creates 100 test riders and 300
-ready orders, runs the scheduled worker, and simulates immediate rider
-acceptance and delivery using up to eight concurrent rider requests:
+## Tests
+
+Run the regular tests using **dedicated test databases**, not shared or
+production data:
+
+```powershell
+mvn test
+```
+
+The integration tests require PostgreSQL and Redis. To avoid real AI calls
+during tests, ensure Groq has no token configured. Mocked AI tests do not
+prove that a live provider works.
+
+There is also an opt-in load test with 100 riders and 300 seeded ready orders:
 
 ```powershell
 mvn "-Dtest=DispatchLoadIntegrationTests" "-Dtomato.stress=true" test
 ```
 
-Run the load test only against dedicated test PostgreSQL and Redis instances.
-It seeds ready, paid orders directly and does not replace a concurrent
-end-to-end live deployment test or the competition simulator.
+Use isolated test databases for this test. It is a local simulation, not a
+live deployment or competition-simulator test.
 
-## Evaluation actors
+### Moving-rider simulator
 
-The test hook `POST /api/eval/actors` is disabled by default. Set
-`TOMATO_EVAL_ENABLED=true` in the environment to enable it for evaluation.
-When enabled, it is publicly accessible and creates accounts and bearer tokens;
-do not enable it outside a controlled evaluation environment.
+The simulator uses the HTTP API to create 200 paid orders and 100 riders,
+periodically send changing rider locations, accept offers, and deliver orders.
+It prints progress and exits unsuccessfully if the run fails or times out after
+five minutes. It requires Node.js 20.3 or newer, evaluation actors enabled on the
+target (`TOMATO_EVAL_ENABLED=true`), and the target's webhook secret.
+It creates actors in small, sequential batches to limit the initial burst.
 
-Its request is:
+Use **only a dedicated test deployment and test databases**. This creates
+persistent actors, orders, and payment records, sends substantial traffic, and
+does not delete the data afterward. It is not a production workload generator
+or a guarantee of competition load-test performance.
 
-```json
-{"riders": 1, "restaurants": 1, "customers": 1,
- "near": {"lat": 12.9716, "lng": 77.5946}, "rider_capacity": 2}
+For the competition's documented mock webhook secret, in PowerShell:
+
+```powershell
+$env:TOMATO_PAYMENT_WEBHOOK_SECRET = "whsec_aiopen_r2_test"
+node .\scripts\simulate.cjs --url http://localhost:8080
 ```
 
-Each actor count must be between 0 and 1,000 per request, and capacity must be
-positive. The response has `riders`, `restaurants`, and `customers` arrays,
-with an `id` and `token` for each actor and `capacity` for riders. Initial
-rider locations are stored in Redis near the specified coordinates.
-Redis GEO supports latitudes from -85.05112878 to 85.05112878.
+Replace the URL with the origin of your dedicated test deployment to run it
+there. The secret must match that deployment's configuration; never put a real
+secret in a command that might be shared or committed. Run the simulator's
+focused mock-server tests with `node --test .\scripts\simulate.test.cjs`.
 
-For deployment, configure `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`,
-`SPRING_DATASOURCE_PASSWORD`, `SPRING_DATA_REDIS_HOST`, and
-`SPRING_DATA_REDIS_PORT`, and `TOMATO_JWT_SECRET` using the hosting provider's
-environment settings. If Redis requires them, also configure
-`SPRING_DATA_REDIS_USERNAME`, `SPRING_DATA_REDIS_PASSWORD`, and
-`SPRING_DATA_REDIS_SSL_ENABLED=true`. Set `TOMATO_PAYMENT_WEBHOOK_SECRET` to
-the provider's webhook secret; the competition test secret is
-`whsec_aiopen_r2_test`. `PORT` is used as the HTTP port when supplied by the
-host. Enable `TOMATO_EVAL_ENABLED=true` only in a controlled evaluation
-environment. Use a securely generated deployment key and deployment
-credentials rather than the local `.env` file.
+To run the 300-order variant with 100 moving riders:
 
-The root `Dockerfile` builds and runs the Spring Boot application on Java 17.
-The host must also provide reachable PostgreSQL and Redis services; the
-container does not start either database.
-AI support is optional. To enable it, set `CLOUDFLARE_ACCOUNT_ID` and
-`CLOUDFLARE_API_TOKEN`; optionally set `CLOUDFLARE_AI_MODEL` to override the
-default Workers AI model. If these credentials are absent, support uses its
-database-grounded rule-based answers.
+```powershell
+node .\scripts\simulate.cjs --url http://localhost:8080 --orders 300
+```
 
-## Free-tier deployment option
+This prints a run ID, setup time, delivery progress at two minutes, and the
+time from starting order creation until the last confirmed delivery. Actor
+creation is excluded from that load time; order creation, payments, dispatch
+and delivery are included. The run continues after two minutes to measure a
+late finish, up to 15 minutes total including setup. It exits unsuccessfully
+if it misses the two-minute target or fails.
 
-The current application configuration can use hosted services through the
-environment variables above. A reasonable no-paid-plan starting point is:
+The simulator checks its own successful acceptances and the assigned rider
+returned during pickup and delivery. It is not the evaluator's simulator and
+does not independently verify every concurrent assignment or historical
+capacity on the server. A passing run alone is not proof of the evaluation
+result. Use the printed run ID to identify the synthetic payment events.
 
-| Component | Free option | Current published limits and caveats |
-| --- | --- | --- |
-| Spring Boot container | [Render Free web service](https://render.com/docs/free) | 512 MB RAM, 0.1 CPU, 750 instance hours per workspace/month; spins down after 15 minutes without inbound traffic. Cold starts make dispatch unsuitable for strict response-time guarantees. |
-| PostgreSQL | [Neon Free](https://neon.tech/pricing) | Permanent free plan, no credit card; 100 CU-hours/project/month, 1 GB/project and 5 GB egress/project/month. Compute suspends after quota limits. |
-| Redis GEO | [Upstash Redis Free](https://upstash.com/pricing/redis) | 250 MB and 500,000 commands/month; one database per free account. Confirm GEO commands are enabled for the selected database before evaluation. |
+#### Recorded deployed run
 
-These are provider-published limits checked on 2026-12-22 and may change.
-Do not upgrade plans or add billing details if you need to avoid charges.
-Render's free application service can sleep, so this stack is appropriate for a
-demo, not a guarantee of always-on dispatch. Render's free PostgreSQL database
-expires after 30 days; use Neon instead for a longer-lived free database.
+On 2026-12-23, a user ran the 300-order variant against the Render test
+deployment with Render Key Value. The simulator used four concurrent order
+creation flows and 100 moving riders (run ID
+`da357763-7eb0-4667-938a-4b762122ce20`).
 
-### Free model options
+- All 300 orders were delivered in 315.672 seconds from the start of order
+  creation; the whole run, including actor setup, took 342.7 seconds.
+- A post-run database check found 300 paid and delivered orders, zero orders
+  with multiple accepted offers, and zero participating riders currently
+  over capacity. The capacity check was a snapshot, not a history of the run.
 
-Downloading open-weight models from [Hugging Face](https://huggingface.co/)
-does not usually incur an API charge, but the selected model's license still
-applies and inference needs compute. The Hugging Face Spaces hardware page
-currently says CPU Basic provides 2 vCPU and 16 GB RAM, but creating a new
-compute-based Space requires a paid plan. Running a downloaded model locally
-with a runtime such as Ollama avoids hosted inference fees, but does not make
-the model available to a deployed Render service.
+Two-minute goal: not met (315.7 s for 300 orders). This was our simulator,
+not the evaluator's, and its workload and environment may differ.
 
-[Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/)
-publishes a free allocation of 10,000 Neurons per day on its Free plan. Usage
-above that requires upgrading to Workers Paid. When configured, support sends
-the normalized question category and minimal authorized order facts (status,
-payment status, rider-assignment flag and delay reason) to Cloudflare; it does
-not send the raw question, order ID, name, address or coordinates. Without
-Cloudflare credentials, or if the provider fails, database-grounded rule-based
-answers remain available. [Google's Gemini API free tier](https://ai.google.dev/gemini-api/docs/pricing)
-is another option, but Google's terms state that content submitted under the
-unpaid quota may be used to improve products and reviewed by people; this
-project does not use Gemini.
+The Groq provider test class also contains an opt-in live test using synthetic
+facts. It requires credentials in the test process, consumes provider quota,
+and does not load `.env` automatically.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the implementation and remaining gaps.
+To test the Groq tool-calling flow from PowerShell without displaying the key:
 
-## API status
+```powershell
+$key = Read-Host "Groq API key" -AsSecureString
+$env:GROQ_API_TOKEN = [System.Net.NetworkCredential]::new("", $key).Password
+$env:TOMATO_GROQ_LIVE_TEST = "true"
+.\mvnw.cmd "-Dtest=GroqSupportAssistantTests#callsGroqWithSyntheticFacts" test
+Remove-Item Env:\GROQ_API_TOKEN, Env:\TOMATO_GROQ_LIVE_TEST
+```
 
-| Area | Status |
+Set `GROQ_AI_MODEL` in the same terminal first if the deployment uses a
+non-default model. This test makes real provider calls using synthetic facts;
+it does not test the deployed application.
+
+## Deploy the application
+
+The repository includes a [Dockerfile](Dockerfile) for the application. The
+container does **not** create PostgreSQL or Redis; both must be available
+separately. For example, an existing Neon PostgreSQL database and Upstash
+Redis database can be reused from a VM.
+
+1. Prepare a host with Docker, PostgreSQL and Redis access.
+2. Configure the environment variables below using your host's secret settings
+   or a protected deployment-only `.env` file.
+3. Build and start the application container.
+4. Configure HTTPS and verify `/docs` and the required API flows.
+
+For a VM using its own protected deployment `.env` file:
+
+```powershell
+docker build -t tomato-dispatch .
+docker run -d --name tomato-dispatch --restart unless-stopped --env-file .env -p 127.0.0.1:8080:8080 tomato-dispatch
+```
+
+These commands assume `PORT` is unset or `8080`. The port is bound to the VM's
+loopback interface. Configure an HTTPS reverse proxy or load balancer to expose
+the service; do not expose the database or Redis ports publicly. Provider
+setup, firewall rules, backups, and monitoring are the deployer's responsibility.
+
+### Deployment environment
+
+| Variable | Purpose |
 | --- | --- |
-| JWT authentication and roles | Implemented |
-| User, restaurant and rider persistence | Implemented |
-| Evaluation actor hook | Implemented, disabled by default |
-| Order creation and idempotency | Implemented |
-| Order state transitions | Implemented; lifecycle tests are limited |
-| Signed payment webhook | Implemented |
-| Rider location ingestion | Implemented |
-| Rider offer listing and acceptance | Implemented |
-| PostgreSQL dispatch worker | Implemented; concurrency/recovery testing remains |
-| SSE live tracking | Implemented; location/status events, heartbeat, initial reconnect snapshot and estimated ETA |
-| Grounded support answers | Implemented; optional Cloudflare Workers AI function calling with rule-based fallback |
-| OpenAPI at `/docs` | Implemented |
+| `SPRING_DATASOURCE_URL` | PostgreSQL JDBC URL, including TLS settings if required |
+| `SPRING_DATASOURCE_USERNAME` | PostgreSQL username |
+| `SPRING_DATASOURCE_PASSWORD` | PostgreSQL password |
+| `SPRING_DATA_REDIS_HOST` | Redis TCP hostname |
+| `SPRING_DATA_REDIS_PORT` | Redis TCP port |
+| `SPRING_DATA_REDIS_USERNAME` | Redis username, if required |
+| `SPRING_DATA_REDIS_PASSWORD` | Redis password, if required |
+| `SPRING_DATA_REDIS_SSL_ENABLED` | Set to `true` when Redis requires TLS |
+| `TOMATO_JWT_SECRET` | Stable base64-encoded signing key |
+| `TOMATO_PAYMENT_WEBHOOK_SECRET` | Webhook signing secret for the intended test environment |
+| `TOMATO_EVAL_ENABLED` | Set to `true` only for a controlled evaluation |
+| `GROQ_API_TOKEN` | Groq API key; omit to use rule-based support |
+| `GROQ_AI_MODEL` | Optional Groq model override |
+| `PORT` | HTTP port; defaults to `8080` |
 
-Required order endpoints:
+Use the Redis **TCP connection details**, not an HTTP REST endpoint. The app
+needs an existing PostgreSQL database and permission to apply migrations.
+Flyway creates tables; it does not copy data from another database.
+
+Never put credentials in the repository or share them in chat. Reusing the
+same databases means deployments share data; avoid running two dispatch workers
+against them concurrently unless that setup has been tested.
+
+The existing Render free deployment can sleep, which also pauses its dispatch
+worker. A VM may avoid that sleep but can still incur charges and needs
+maintenance. Check the hosting provider's current terms and limits; neither
+option guarantees availability or competition performance.
+
+## Support and AI
+
+Support returns one of these `answerSource` values:
+
+- `RULE_BASED`: Groq is not configured.
+- `RULE_BASED_FALLBACK`: Groq failed.
+- `AI`: Groq returned an answer.
+
+Set `GROQ_API_TOKEN` to enable Groq. `GROQ_AI_MODEL` optionally overrides the
+default `openai/gpt-oss-120b` model. Groq uses Spring AI with reasoning replay
+disabled; its order-facts tool can only access facts for the order authorized
+by the application.
+
+Groq receives a normalized question category and minimal authorized order
+facts, not the raw question, order ID, name, address, or coordinates. Both an
+isolated Spring AI probe and the application's Groq adapter have completed
+live synthetic tool calls. A real-order application request and deployment
+still need live verification. AI answers can still be incorrect despite
+grounding prompts.
+
+## Evaluation and API
+
+`POST /api/eval/actors` creates test actors and tokens. It is disabled by
+default; enabling it makes the endpoint public, so use it only in a controlled
+evaluation environment.
+
+The main endpoints are:
 
 - `POST /api/orders`
 - `POST /api/orders/{id}/status`
@@ -187,7 +270,5 @@ Required order endpoints:
 - `POST /api/support/ask`
 - `POST /api/eval/actors`
 
-The ETA is a straight-line distance estimate using a configurable average
-speed, not a route-aware or guaranteed arrival time. AI answers are optional
-and depend on Cloudflare credentials and available quota; the rule-based
-database-grounded fallback remains available.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation details and
+limitations.

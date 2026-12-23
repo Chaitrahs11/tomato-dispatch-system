@@ -17,10 +17,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
-@SpringBootTest(properties = {
-		"TOMATO_JWT_SECRET=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
-		"tomato.dispatch.retry-delay-seconds=0"
-})
+@SpringBootTest(properties = "TOMATO_JWT_SECRET=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 @Transactional
 class DispatchWorkerIntegrationTests {
 
@@ -76,6 +73,26 @@ class DispatchWorkerIntegrationTests {
 	}
 
 	@Test
+	void nearbyReturnsFreshRidersInDistanceOrderAndExcludesMissingOrStaleLocations() {
+		UUID missing = UUID.randomUUID();
+		UUID outsideRadius = UUID.randomUUID();
+		try {
+			locations.save(missing, 0.00005, 0.00005);
+			locations.save(outsideRadius, 1, 1);
+			redis.opsForZSet().remove("tomato:riders:last_seen", missing.toString());
+			redis.opsForZSet().add("tomato:riders:last_seen", firstRiderId.toString(),
+					System.currentTimeMillis() - 61_000);
+
+			assertEquals(List.of(secondRiderId),
+					locations.nearby(0.0, 0.0, 10).stream()
+							.filter(List.of(firstRiderId, secondRiderId, missing, outsideRadius)::contains).toList());
+		}
+		finally {
+			locations.remove(List.of(missing, outsideRadius));
+		}
+	}
+
+	@Test
 	void triesUnseenRiderBeforeRetryingTimeoutAndNeverRetriesDeclinedRider() {
 		assertEquals(List.of(firstRiderId, secondRiderId),
 				locations.nearby(0.0, 0.0, 10).stream()
@@ -95,8 +112,8 @@ class DispatchWorkerIntegrationTests {
 		assertNotEquals(firstOfferedRider, secondOfferedRider);
 
 		jdbc.update("UPDATE dispatch_offers SET status = 'EXPIRED', "
-				+ "created_at = CURRENT_TIMESTAMP - INTERVAL '2 seconds', "
-				+ "expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second' "
+				+ "created_at = CURRENT_TIMESTAMP - INTERVAL '32 seconds', "
+				+ "expires_at = CURRENT_TIMESTAMP - INTERVAL '31 seconds' "
 				+ "WHERE order_id = ? AND status = 'PENDING'", orderId);
 		jdbc.update("UPDATE dispatch_jobs SET status = 'PENDING', run_at = CURRENT_TIMESTAMP "
 				+ "WHERE order_id = ?", orderId);
@@ -129,7 +146,6 @@ class DispatchWorkerIntegrationTests {
 		assertEquals(1, jdbc.queryForObject(
 				"SELECT COUNT(*) FROM dispatch_offers WHERE order_id = ? AND status = 'EXPIRED'",
 				Integer.class, orderId));
-		worker.poll();
 		UUID second = jdbc.queryForObject(
 				"SELECT rider_id FROM dispatch_offers WHERE order_id = ? AND status = 'PENDING'",
 				UUID.class, orderId);

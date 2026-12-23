@@ -18,11 +18,11 @@ import org.springframework.stereotype.Service;
 public class SupportService {
 
 	private final JdbcTemplate jdbc;
-	private final CloudflareSupportAssistant assistant;
+	private final SupportAssistant assistant;
 
-	public SupportService(JdbcTemplate jdbc, CloudflareSupportAssistant assistant) {
+	public SupportService(JdbcTemplate jdbc, GroqSupportAssistant groq) {
 		this.jdbc = jdbc;
-		this.assistant = assistant;
+		this.assistant = groq;
 	}
 
 	public SupportAskResponse ask(Jwt jwt, SupportAskRequest request) {
@@ -39,13 +39,13 @@ public class SupportService {
 		}
 
 		String intent = classifyIntent(request.question());
-		Optional<CloudflareSupportAssistant.Answer> aiAnswer =
+		Optional<SupportAssistant.Answer> aiAnswer =
 				assistant.answer(intent, () -> orderFacts(request.orderId()));
-		SupportOrderFacts facts = aiAnswer.map(CloudflareSupportAssistant.Answer::facts)
+		SupportOrderFacts facts = aiAnswer.map(SupportAssistant.Answer::facts)
 				.orElseGet(() -> orderFacts(request.orderId()));
 		String answerSource = aiAnswer.isPresent() ? "AI"
 				: assistant.isConfigured() ? "RULE_BASED_FALLBACK" : "RULE_BASED";
-		String answer = aiAnswer.map(CloudflareSupportAssistant.Answer::text)
+		String answer = aiAnswer.map(SupportAssistant.Answer::text)
 				.orElseGet(() -> ruleBasedAnswer(intent, facts));
 
 		return new SupportAskResponse(request.orderId(), answer, facts.delayReason(),

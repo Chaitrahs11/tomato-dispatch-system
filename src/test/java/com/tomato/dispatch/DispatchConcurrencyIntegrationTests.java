@@ -152,9 +152,10 @@ class DispatchConcurrencyIntegrationTests {
 		Callable<MvcResult> send = () -> mvc.perform(post("/api/payments/webhook")
 				.header("X-Signature", signature).contentType("application/json").content(body)).andReturn();
 		List<MvcResult> results = runTogether(List.of(send, send));
-		for (MvcResult result : results) {
-			assertEquals(200, result.getResponse().getStatus(), result.getResponse().getContentAsString());
-		}
+		assertEquals(List.of(200, 401), results.stream()
+				.map(result -> result.getResponse().getStatus()).sorted().toList());
+		assertTrue(results.stream().filter(result -> result.getResponse().getStatus() == 401)
+				.findFirst().orElseThrow().getResponse().getContentAsString().contains("REPLAYED_WEBHOOK"));
 		assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM payment_events WHERE event_id = ?",
 				Integer.class, eventId));
 		assertEquals("SUCCEEDED", jdbc.queryForObject("SELECT payment_status FROM orders WHERE id = ?",

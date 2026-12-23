@@ -7,6 +7,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import com.tomato.dispatch.service.ApiConflictException;
 
 @RestControllerAdvice
@@ -25,6 +26,11 @@ public class ApiExceptionHandler {
 	@ExceptionHandler(MissingRequestHeaderException.class)
 	ResponseEntity<ApiError> missingHeader(MissingRequestHeaderException exception) {
 		return badRequest("Missing required header: " + exception.getHeaderName());
+	}
+
+	@ExceptionHandler(MethodArgumentTypeMismatchException.class)
+	ResponseEntity<ApiError> invalidParameter(MethodArgumentTypeMismatchException exception) {
+		return badRequest("Request parameter is invalid: " + exception.getName());
 	}
 
 	@ExceptionHandler(ApiConflictException.class)
