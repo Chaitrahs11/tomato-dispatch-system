@@ -120,6 +120,41 @@ there. The secret must match that deployment's configuration; never put a real
 secret in a command that might be shared or committed. Run the simulator's
 focused mock-server tests with `node --test .\scripts\simulate.test.cjs`.
 
+To run the 300-order variant with 100 moving riders:
+
+```powershell
+node .\scripts\simulate.cjs --url http://localhost:8080 --orders 300
+```
+
+This prints a run ID, setup time, delivery progress at two minutes, and the
+time from starting order creation until the last confirmed delivery. Actor
+creation is excluded from that load time; order creation, payments, dispatch
+and delivery are included. The run continues after two minutes to measure a
+late finish, up to 15 minutes total including setup. It exits unsuccessfully
+if it misses the two-minute target or fails.
+
+The simulator checks its own successful acceptances and the assigned rider
+returned during pickup and delivery. It is not the evaluator's simulator and
+does not independently verify every concurrent assignment or historical
+capacity on the server. A passing run alone is not proof of the evaluation
+result. Use the printed run ID to identify the synthetic payment events.
+
+#### Recorded deployed run
+
+On 2026-12-23, a user ran the 300-order variant against the Render test
+deployment with Render Key Value. The simulator used four concurrent order
+creation flows and 100 moving riders (run ID
+`da357763-7eb0-4667-938a-4b762122ce20`).
+
+- All 300 orders were delivered in 315.672 seconds from the start of order
+  creation; the whole run, including actor setup, took 342.7 seconds.
+- A post-run database check found 300 paid and delivered orders, zero orders
+  with multiple accepted offers, and zero participating riders currently
+  over capacity. The capacity check was a snapshot, not a history of the run.
+
+Two-minute goal: not met (315.7 s for 300 orders). This was our simulator,
+not the evaluator's, and its workload and environment may differ.
+
 The Groq provider test class also contains an opt-in live test using synthetic
 facts. It requires credentials in the test process, consumes provider quota,
 and does not load `.env` automatically.

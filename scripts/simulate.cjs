@@ -3,6 +3,7 @@
 
 const crypto = require("node:crypto");
 const { setMaxListeners } = require("node:events");
+const { performance } = require("node:perf_hooks");
 
 const delay = (ms, signal) => new Promise((resolve, reject) => {
 	if (signal.aborted) {
@@ -24,12 +25,14 @@ async function runSimulation(options) {
 	const {
 		baseUrl, webhookSecret, groupCount = 20, ridersPerGroup = 5, ordersPerGroup = 10,
 		pingIntervalMs = 5000, pollIntervalMs = 3000, timeoutMs = 300000,
-		log = console.log,
+		requestTimeoutMs = 30000, reportTarget = false, targetMs = 120000, log = console.log,
 	} = options;
 	const controller = new AbortController();
 	setMaxListeners(0, controller.signal);
 	const timeout = setTimeout(() => controller.abort(new Error("Simulation timed out")), timeoutMs);
-	const stats = { created: 0, paid: 0, ready: 0, accepted: 0, pickedUp: 0, delivered: 0, pings: 0, conflicts: 0 };
+	const stats = { created: 0, paid: 0, ready: 0, accepted: 0, pickedUp: 0, delivered: 0,
+		deliveredWithinTarget: 0, pings: 0, conflicts: 0 };
+	const runId = crypto.randomUUID();
 	const totalOrders = groupCount * ordersPerGroup;
 	const totalRiders = groupCount * ridersPerGroup;
 	const knownOrders = new Set();
@@ -38,6 +41,8 @@ async function runSimulation(options) {
 	const movedRiders = new Set();
 	let fatalError;
 	let riderTasks;
+	let loadStart;
+	let lastDeliveryMs;
 
 	function fail(error) {
 		if (!fatalError) fatalError = error;
@@ -48,12 +53,24 @@ async function runSimulation(options) {
 		const requestHeaders = { Accept: "application/json", ...headers };
 		if (body !== undefined) requestHeaders["Content-Type"] = "application/json";
 		if (token) requestHeaders.Authorization = `Bearer ${token}`;
-		const response = await fetch(new URL(path, baseUrl), {
-			method, headers: requestHeaders,
-			body: body === undefined ? undefined : JSON.stringify(body),
-			signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
-		});
-		const text = await response.text();
+		const requestTimeout = AbortSignal.timeout(requestTimeoutMs);
+		let response;
+		let text;
+		try {
+			response = await fetch(new URL(path, baseUrl), {
+				method, headers: requestHeaders,
+				body: body === undefined ? undefined : JSON.stringify(body),
+				signal: AbortSignal.any([controller.signal, requestTimeout]),
+			});
+			text = await response.text();
+		}
+		catch (error) {
+			if (controller.signal.aborted) throw controller.signal.reason;
+			if (requestTimeout.aborted) {
+				throw new Error(`${method} ${path} timed out after ${requestTimeoutMs} ms`);
+			}
+			throw error;
+		}
 		let data = null;
 		if (text) {
 			try {
@@ -125,7 +142,7 @@ async function runSimulation(options) {
 		stats.created++;
 
 		const payment = {
-			id: `simulator-${crypto.randomUUID()}`, type: "payment.succeeded",
+			id: `simulator-${runId}-${crypto.randomUUID()}`, type: "payment.succeeded",
 			data: { order_id: orderId, amount: 49.50 },
 		};
 		const timestamp = Math.floor(Date.now() / 1000).toString();
@@ -190,8 +207,16 @@ async function runSimulation(options) {
 						const result = await request("POST", `/api/orders/${offer.order_id}/status`,
 							{ status }, rider.token);
 						if (result.data?.status !== status) throw new Error(`Order did not become ${status}`);
+						if (result.data?.riderId !== rider.id) {
+							throw new Error("Order status response has an unexpected assigned rider");
+						}
 						if (status === "PICKED_UP") stats.pickedUp++;
-						else stats.delivered++;
+						else {
+							const elapsed = performance.now() - loadStart;
+							stats.delivered++;
+							if (elapsed <= targetMs) stats.deliveredWithinTarget++;
+							if (stats.delivered === totalOrders) lastDeliveryMs = elapsed;
+						}
 					}
 				}
 			}
@@ -199,10 +224,12 @@ async function runSimulation(options) {
 		}
 	}
 
-	const start = Date.now();
+	const start = performance.now();
 	let progress;
+	let targetTimer;
 	try {
 		log(`Creating ${totalRiders} riders and ${totalOrders} orders at ${baseUrl}`);
+		log(`RUN_ID: ${runId}`);
 		const customerResponse = await request("POST", "/api/eval/actors", {
 			riders: 0, restaurants: 0, customers: 1,
 			near: { lat: 63.1, lng: -140.1 }, rider_capacity: 2,
@@ -217,6 +244,12 @@ async function runSimulation(options) {
 			log(`Actors: ${((index + 1) * ridersPerGroup)}/${totalRiders} riders created.`);
 		}
 		log(`Created ${totalRiders} riders. Sending changing locations and creating orders...`);
+		loadStart = performance.now();
+		log(`SETUP_TIME: ${((loadStart - start) / 1000).toFixed(3)} seconds.`);
+		if (reportTarget) {
+			targetTimer = setTimeout(() => log(`TARGET_CHECK: ${stats.deliveredWithinTarget}/${totalOrders} `
+				+ `confirmed delivered within ${(targetMs / 1000).toFixed(3)} seconds.`), targetMs);
+		}
 		progress = setInterval(() => log(`Progress: created ${stats.created}/${totalOrders}, ready ${stats.ready}, `
 			+ `offers seen ${observedOffers.size}, accepted ${stats.accepted}, delivered ${stats.delivered}, `
 			+ `offer conflicts ${stats.conflicts}, moving riders ${movedRiders.size}/${totalRiders}, pings ${stats.pings}`), 10000);
@@ -234,8 +267,16 @@ async function runSimulation(options) {
 		}
 		log(`COMPLETE: ${stats.delivered}/${totalOrders} orders delivered; `
 			+ `${movedRiders.size}/${totalRiders} riders moved; ${stats.pings} location pings; `
-			+ `${stats.conflicts} expected offer conflicts; ${((Date.now() - start) / 1000).toFixed(1)} seconds.`);
-		return { ...stats, movingRiders: movedRiders.size };
+			+ `${stats.conflicts} expected offer conflicts; ${((performance.now() - start) / 1000).toFixed(1)} seconds total.`);
+		log(`LOAD_TIME: ${(lastDeliveryMs / 1000).toFixed(3)} seconds from starting order creation to last delivery.`);
+		const targetMet = lastDeliveryMs <= targetMs;
+		if (reportTarget) {
+			log(`TWO_MINUTE_TARGET: ${targetMet ? "MET" : "NOT MET"}; `
+				+ `${stats.deliveredWithinTarget}/${totalOrders} confirmed within ${(targetMs / 1000).toFixed(3)} seconds.`);
+		}
+		log(`RUN_ID: ${runId}`);
+		return { ...stats, movingRiders: movedRiders.size, runId,
+			setupMs: loadStart - start, loadMs: lastDeliveryMs, targetMet };
 	}
 	catch (error) {
 		fail(error);
@@ -244,18 +285,25 @@ async function runSimulation(options) {
 			+ `offers seen ${observedOffers.size}, accepted ${stats.accepted}, picked up ${stats.pickedUp}, `
 			+ `delivered ${stats.delivered}, offer conflicts ${stats.conflicts}, `
 			+ `moving riders ${movedRiders.size}/${totalRiders}, pings ${stats.pings}.`);
+		if (loadStart !== undefined) {
+			log(`LOAD_ELAPSED: ${((performance.now() - loadStart) / 1000).toFixed(3)} seconds; `
+				+ `${stats.deliveredWithinTarget}/${totalOrders} confirmed within ${(targetMs / 1000).toFixed(3)} seconds.`);
+		}
+		log(`RUN_ID: ${runId}`);
 		throw fatalError;
 	}
 	finally {
 		clearTimeout(timeout);
+		clearTimeout(targetTimer);
 		clearInterval(progress);
 	}
 }
 
 async function main() {
 	const args = process.argv.slice(2);
-	if (args.length !== 2 || args[0] !== "--url") {
-		throw new Error("Usage: node scripts/simulate.cjs --url <test-server-url>");
+	if (![2, 4].includes(args.length) || args[0] !== "--url"
+		|| (args.length === 4 && (args[2] !== "--orders" || !["200", "300"].includes(args[3])))) {
+		throw new Error("Usage: node scripts/simulate.cjs --url <test-server-url> [--orders 200|300]");
 	}
 	let url;
 	try {
@@ -273,7 +321,11 @@ async function main() {
 	}
 	const webhookSecret = process.env.TOMATO_PAYMENT_WEBHOOK_SECRET;
 	if (!webhookSecret) throw new Error("Set TOMATO_PAYMENT_WEBHOOK_SECRET for the test server");
-	await runSimulation({ baseUrl: url.origin, webhookSecret });
+	const orderCount = args.length === 4 ? Number(args[3]) : 200;
+	const result = await runSimulation({ baseUrl: url.origin, webhookSecret,
+		ordersPerGroup: orderCount / 20, timeoutMs: orderCount === 300 ? 900000 : 300000,
+		reportTarget: orderCount === 300 });
+	if (orderCount === 300 && !result.targetMet) process.exitCode = 1;
 }
 
 if (require.main === module) {
