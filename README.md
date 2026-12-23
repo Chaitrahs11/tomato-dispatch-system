@@ -94,6 +94,32 @@ mvn "-Dtest=DispatchLoadIntegrationTests" "-Dtomato.stress=true" test
 Use isolated test databases for this test. It is a local simulation, not a
 live deployment or competition-simulator test.
 
+### Moving-rider simulator
+
+The simulator uses the HTTP API to create 200 paid orders and 100 riders,
+periodically send changing rider locations, accept offers, and deliver orders.
+It prints progress and exits unsuccessfully if the run fails or times out after
+five minutes. It requires Node.js 20.3 or newer, evaluation actors enabled on the
+target (`TOMATO_EVAL_ENABLED=true`), and the target's webhook secret.
+It creates actors in small, sequential batches to limit the initial burst.
+
+Use **only a dedicated test deployment and test databases**. This creates
+persistent actors, orders, and payment records, sends substantial traffic, and
+does not delete the data afterward. It is not a production workload generator
+or a guarantee of competition load-test performance.
+
+For the competition's documented mock webhook secret, in PowerShell:
+
+```powershell
+$env:TOMATO_PAYMENT_WEBHOOK_SECRET = "whsec_aiopen_r2_test"
+node .\scripts\simulate.cjs --url http://localhost:8080
+```
+
+Replace the URL with the origin of your dedicated test deployment to run it
+there. The secret must match that deployment's configuration; never put a real
+secret in a command that might be shared or committed. Run the simulator's
+focused mock-server tests with `node --test .\scripts\simulate.test.cjs`.
+
 The Groq provider test class also contains an opt-in live test using synthetic
 facts. It requires credentials in the test process, consumes provider quota,
 and does not load `.env` automatically.

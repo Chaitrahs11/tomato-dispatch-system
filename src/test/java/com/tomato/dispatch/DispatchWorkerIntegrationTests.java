@@ -73,6 +73,26 @@ class DispatchWorkerIntegrationTests {
 	}
 
 	@Test
+	void nearbyReturnsFreshRidersInDistanceOrderAndExcludesMissingOrStaleLocations() {
+		UUID missing = UUID.randomUUID();
+		UUID outsideRadius = UUID.randomUUID();
+		try {
+			locations.save(missing, 0.00005, 0.00005);
+			locations.save(outsideRadius, 1, 1);
+			redis.opsForZSet().remove("tomato:riders:last_seen", missing.toString());
+			redis.opsForZSet().add("tomato:riders:last_seen", firstRiderId.toString(),
+					System.currentTimeMillis() - 61_000);
+
+			assertEquals(List.of(secondRiderId),
+					locations.nearby(0.0, 0.0, 10).stream()
+							.filter(List.of(firstRiderId, secondRiderId, missing, outsideRadius)::contains).toList());
+		}
+		finally {
+			locations.remove(List.of(missing, outsideRadius));
+		}
+	}
+
+	@Test
 	void triesUnseenRiderBeforeRetryingTimeoutAndNeverRetriesDeclinedRider() {
 		assertEquals(List.of(firstRiderId, secondRiderId),
 				locations.nearby(0.0, 0.0, 10).stream()

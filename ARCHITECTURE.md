@@ -88,9 +88,10 @@ remaining design and verification work.
   payment succeeds.
 - **Record updates:** generate UUIDs in Java and update an order's `updated_at`
   in the application whenever the order changes.
-- **Locations:** Redis GEO supports nearby searches; a separate last-seen time
-  is needed to exclude riders silent for 60 seconds. Redis data is not used to
-  enforce capacity.
+- **Locations:** Redis GEO supports nearby searches; a Lua script filters the
+  distance-ordered results against last-seen timestamps in one Redis operation,
+  excluding riders silent for 60 seconds without a network call per rider.
+  Redis data is not used to enforce capacity.
 - **Tracking:** the authorized SSE endpoint sends an initial snapshot, order
   status changes, fresh rider-location updates and 15-second heartbeat
   comments. Browser reconnects receive a new current snapshot; historical

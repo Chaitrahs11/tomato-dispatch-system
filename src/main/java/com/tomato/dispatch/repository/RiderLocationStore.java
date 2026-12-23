@@ -24,8 +24,18 @@ public class RiderLocationStore {
 
 	private final StringRedisTemplate redis;
 	private static final DefaultRedisScript<List> NEARBY_SCRIPT = new DefaultRedisScript<>("""
-			return redis.call('GEOSEARCH', KEYS[1], 'FROMLONLAT', ARGV[1], ARGV[2],
+			local nearby = redis.call('GEOSEARCH', KEYS[1], 'FROMLONLAT', ARGV[1], ARGV[2],
 				'BYRADIUS', ARGV[3], 'km', 'ASC', 'WITHDIST')
+			local time = redis.call('TIME')
+			local cutoff = time[1] * 1000 + math.floor(time[2] / 1000) - 60000
+			local fresh = {}
+			for _, rider in ipairs(nearby) do
+				local lastSeen = redis.call('ZSCORE', KEYS[2], rider[1])
+				if lastSeen and tonumber(lastSeen) >= cutoff then
+					table.insert(fresh, rider)
+				end
+			end
+			return fresh
 			""", List.class);
 
 	public RiderLocationStore(StringRedisTemplate redis) {
@@ -60,7 +70,7 @@ public class RiderLocationStore {
 
 	public List<UUID> nearby(double latitude, double longitude, double radiusKm) {
 		@SuppressWarnings("unchecked")
-		List<Object> result = redis.execute(NEARBY_SCRIPT, List.of(GEO_KEY),
+		List<Object> result = redis.execute(NEARBY_SCRIPT, List.of(GEO_KEY, LAST_SEEN_KEY),
 				Double.toString(longitude), Double.toString(latitude), Double.toString(radiusKm));
 		if (result == null) {
 			return List.of();
@@ -78,11 +88,7 @@ public class RiderLocationStore {
 				addNearby(ordered, result.get(i), result.get(i + 1));
 			}
 		}
-		long cutoff = System.currentTimeMillis() - 60_000;
-		return ordered.keySet().stream().filter(riderId -> {
-			Double lastSeen = redis.opsForZSet().score(LAST_SEEN_KEY, riderId.toString());
-			return lastSeen != null && lastSeen >= cutoff;
-		}).toList();
+		return ordered.keySet().stream().toList();
 	}
 
 	private static void addNearby(java.util.Map<UUID, Double> ordered, Object member, Object distance) {
