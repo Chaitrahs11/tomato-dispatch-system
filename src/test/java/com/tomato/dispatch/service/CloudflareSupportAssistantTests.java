@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -56,6 +57,25 @@ class CloudflareSupportAssistantTests {
 		assertEquals("Your order is ready.", answer.orElseThrow().text());
 		assertEquals(facts, answer.orElseThrow().facts());
 		server.verify();
+	}
+
+	@Test
+	@EnabledIfEnvironmentVariable(named = "TOMATO_CLOUDFLARE_LIVE_TEST", matches = "true")
+	void callsCloudflareWithSyntheticFacts() {
+		String accountId = System.getenv("CLOUDFLARE_ACCOUNT_ID");
+		String token = System.getenv("CLOUDFLARE_API_TOKEN");
+		assertTrue(accountId != null && !accountId.isBlank(), "Cloudflare account ID is required");
+		assertTrue(token != null && !token.isBlank(), "Cloudflare API token is required");
+		var liveAssistant = new CloudflareSupportAssistant(RestClient.create(), accountId, token,
+				"@cf/ibm-granite/granite-4.0-h-micro");
+		AtomicInteger calls = new AtomicInteger();
+		var answer = liveAssistant.answer("ORDER_STATUS", () -> {
+			calls.incrementAndGet();
+			return facts;
+		});
+		assertEquals(1, calls.get(), "The model must request the authorized facts tool");
+		assertTrue(answer.isPresent(), "Cloudflare must return a support answer");
+		assertEquals(facts, answer.orElseThrow().facts());
 	}
 
 	@Test

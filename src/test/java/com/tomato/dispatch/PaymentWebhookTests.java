@@ -2,6 +2,7 @@ package com.tomato.dispatch;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.math.BigDecimal;
@@ -54,7 +55,7 @@ class PaymentWebhookTests {
 	}
 
 	@Test
-	void acceptsSignedWebhookAndDuplicateIsIdempotent() throws Exception {
+	void acceptsSignedWebhookAndRejectsDuplicateWithoutReprocessing() throws Exception {
 		String body = """
 				{"id":"pay_test_1","type":"payment.succeeded","data":{"order_id":"%s","amount":49.50}}
 				""".formatted(orderId).replace("\n", "").trim();
@@ -69,7 +70,8 @@ class PaymentWebhookTests {
 						.header("X-Signature", signature)
 						.contentType("application/json")
 						.content(body))
-				.andExpect(status().isOk());
+				.andExpect(status().isUnauthorized())
+				.andExpect(jsonPath("$.error.code").value("REPLAYED_WEBHOOK"));
 
 		assertEquals("SUCCEEDED", jdbc.queryForObject(
 				"SELECT payment_status FROM orders WHERE id = ?", String.class, orderId));
@@ -77,6 +79,18 @@ class PaymentWebhookTests {
 				"SELECT status FROM orders WHERE id = ?", String.class, orderId));
 		assertEquals(1, jdbc.queryForObject(
 				"SELECT COUNT(*) FROM payment_events WHERE event_id = 'pay_test_1'", Integer.class));
+	}
+
+	@Test
+	void rejectsSignedWebhookWithMissingPaymentData() throws Exception {
+		String body = """
+				{"id":"invalid","type":"payment.succeeded","data":{"order_id":"%s"}}
+				""".formatted(orderId).trim();
+		mvc.perform(post("/api/payments/webhook")
+						.header("X-Signature", sign(body))
+						.contentType("application/json").content(body))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.error.code").value("INVALID_REQUEST"));
 	}
 
 	@Test

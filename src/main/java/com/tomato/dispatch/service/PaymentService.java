@@ -15,6 +15,7 @@ import com.tomato.dispatch.model.OrderStatus;
 import com.tomato.dispatch.model.PaymentStatus;
 import com.tomato.dispatch.repository.OrderRepository;
 import com.tomato.dispatch.repository.PaymentEventRepository;
+import jakarta.validation.Validator;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -30,16 +31,18 @@ public class PaymentService {
 	private final PaymentEventRepository events;
 	private final JdbcTemplate jdbc;
 	private final TrackingService tracking;
+	private final Validator validator;
 	private final String secret;
 
 	public PaymentService(ObjectMapper mapper, OrderRepository orders, PaymentEventRepository events,
-			JdbcTemplate jdbc, TrackingService tracking,
+			JdbcTemplate jdbc, TrackingService tracking, Validator validator,
 			@Value("${TOMATO_PAYMENT_WEBHOOK_SECRET:whsec_aiopen_r2_test}") String secret) {
 		this.mapper = mapper;
 		this.orders = orders;
 		this.events = events;
 		this.jdbc = jdbc;
 		this.tracking = tracking;
+		this.validator = validator;
 		this.secret = secret;
 	}
 
@@ -56,17 +59,14 @@ public class PaymentService {
 		catch (Exception ex) {
 			throw new ApiConflictException("INVALID_REQUEST", "Webhook body is invalid");
 		}
+		if (request == null || !validator.validate(request).isEmpty()) {
+			throw new ApiConflictException("INVALID_REQUEST", "Webhook body is invalid");
+		}
 
 		String payloadHash = sha256(rawBody);
 		var existing = events.findById(request.id());
 		if (existing.isPresent()) {
-			PaymentEvent event = existing.get();
-			if (!event.getPayloadHash().equals(payloadHash)
-					|| !event.getOrderId().equals(request.data().orderId())
-					|| event.getAmount().compareTo(request.data().amount()) != 0) {
-				throw new ApiConflictException("WEBHOOK_CONFLICT", "Webhook event conflicts with prior processing");
-			}
-			return;
+			rejectDuplicate(existing.get(), request, payloadHash);
 		}
 
 		if (!"payment.succeeded".equals(request.type())) {
@@ -86,8 +86,9 @@ public class PaymentService {
 				ON CONFLICT (event_id) DO NOTHING
 				""", request.id(), order.getId(), request.data().amount(), payloadHash);
 		if (inserted == 0) {
-			validateDuplicate(request, payloadHash);
-			return;
+			PaymentEvent event = events.findById(request.id())
+					.orElseThrow(() -> new IllegalStateException("Conflicting payment event was not found"));
+			rejectDuplicate(event, request, payloadHash);
 		}
 
 		if (order.getPaymentStatus() == PaymentStatus.PENDING) {
@@ -101,14 +102,13 @@ public class PaymentService {
 		}
 	}
 
-	private void validateDuplicate(PaymentWebhookRequest request, String payloadHash) {
-		PaymentEvent event = events.findById(request.id())
-				.orElseThrow(() -> new IllegalStateException("Conflicting payment event was not found"));
+	private void rejectDuplicate(PaymentEvent event, PaymentWebhookRequest request, String payloadHash) {
 		if (!event.getPayloadHash().equals(payloadHash)
 				|| !event.getOrderId().equals(request.data().orderId())
 				|| event.getAmount().compareTo(request.data().amount()) != 0) {
 			throw new ApiConflictException("WEBHOOK_CONFLICT", "Webhook event conflicts with prior processing");
 		}
+		throw new ApiConflictException("REPLAYED_WEBHOOK", "Webhook event has already been processed");
 	}
 
 	private Signature parseSignature(String header) {

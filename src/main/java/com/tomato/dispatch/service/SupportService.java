@@ -10,6 +10,7 @@ import java.util.UUID;
 import com.tomato.dispatch.dto.SupportAskRequest;
 import com.tomato.dispatch.dto.SupportAskResponse;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
@@ -18,11 +19,16 @@ import org.springframework.stereotype.Service;
 public class SupportService {
 
 	private final JdbcTemplate jdbc;
-	private final CloudflareSupportAssistant assistant;
+	private final SupportAssistant assistant;
 
-	public SupportService(JdbcTemplate jdbc, CloudflareSupportAssistant assistant) {
+	public SupportService(JdbcTemplate jdbc, CloudflareSupportAssistant cloudflare, GroqSupportAssistant groq,
+			@Value("${tomato.ai.provider:cloudflare}") String provider) {
 		this.jdbc = jdbc;
-		this.assistant = assistant;
+		this.assistant = switch (provider.toLowerCase(Locale.ROOT)) {
+			case "cloudflare" -> cloudflare;
+			case "groq" -> groq;
+			default -> throw new IllegalArgumentException("Unsupported support AI provider");
+		};
 	}
 
 	public SupportAskResponse ask(Jwt jwt, SupportAskRequest request) {
@@ -39,13 +45,13 @@ public class SupportService {
 		}
 
 		String intent = classifyIntent(request.question());
-		Optional<CloudflareSupportAssistant.Answer> aiAnswer =
+		Optional<SupportAssistant.Answer> aiAnswer =
 				assistant.answer(intent, () -> orderFacts(request.orderId()));
-		SupportOrderFacts facts = aiAnswer.map(CloudflareSupportAssistant.Answer::facts)
+		SupportOrderFacts facts = aiAnswer.map(SupportAssistant.Answer::facts)
 				.orElseGet(() -> orderFacts(request.orderId()));
 		String answerSource = aiAnswer.isPresent() ? "AI"
 				: assistant.isConfigured() ? "RULE_BASED_FALLBACK" : "RULE_BASED";
-		String answer = aiAnswer.map(CloudflareSupportAssistant.Answer::text)
+		String answer = aiAnswer.map(SupportAssistant.Answer::text)
 				.orElseGet(() -> ruleBasedAnswer(intent, facts));
 
 		return new SupportAskResponse(request.orderId(), answer, facts.delayReason(),

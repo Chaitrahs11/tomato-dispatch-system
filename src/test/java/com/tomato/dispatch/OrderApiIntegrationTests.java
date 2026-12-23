@@ -47,6 +47,14 @@ class OrderApiIntegrationTests {
 	}
 
 	@Test
+	void rejectsMalformedOrderIdWithConsistentError() throws Exception {
+		String token = tokens.issue(customerId, UserRole.CUSTOMER);
+		mvc.perform(get("/api/orders/not-a-uuid").header("Authorization", "Bearer " + token))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.error.code").value("INVALID_REQUEST"));
+	}
+
+	@Test
 	void createsOneOrderAndReturnsTheSameOrderForMatchingIdempotencyKey() throws Exception {
 		String token = tokens.issue(customerId, UserRole.CUSTOMER);
 		String body = """

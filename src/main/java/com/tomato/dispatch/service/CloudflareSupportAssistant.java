@@ -28,7 +28,7 @@ import org.springframework.web.client.RestClientResponseException;
 import tools.jackson.databind.JsonNode;
 
 @Service
-public class CloudflareSupportAssistant {
+public class CloudflareSupportAssistant implements SupportAssistant {
 
 	private static final Logger log = LoggerFactory.getLogger(CloudflareSupportAssistant.class);
 	private static final Set<String> ERROR_TERMS = Set.of(
@@ -37,13 +37,6 @@ public class CloudflareSupportAssistant {
 			"required", "role", "string", "tool", "tool_call", "tool_calls", "tool_call_id",
 			"tool_choice", "tools", "unexpected", "unsupported");
 	private static final Pattern ERROR_WORD = Pattern.compile("[a-z_]+");
-	private static final String SYSTEM_PROMPT = """
-			You are a concise order-support assistant. Use only the supplied status, payment status,
-			rider assignment and delay reason. Do not invent a location, ETA, event or cause.
-			If the facts do not answer the request, say what is unknown and direct the customer
-			to live tracking or support. Never ask for personal or payment details.
-			""";
-
 	private final RestClient client;
 	private final String accountId;
 	private final String apiToken;
@@ -74,12 +67,12 @@ public class CloudflareSupportAssistant {
 		}
 		try {
 			List<Map<String, Object>> messages = List.of(
-					Map.of("role", "system", "content", SYSTEM_PROMPT),
+					Map.of("role", "system", "content", SupportAssistant.SYSTEM_PROMPT),
 					Map.of("role", "user", "content",
 							"Request category: " + intent
 									+ ". Call get_authorized_order_facts before answering."));
 			ApiResponse toolResponse = request(
-					Map.of("messages", messages, "tools", List.of(orderFactsTool())), "tool request");
+					Map.of("messages", messages, "tools", List.of(SupportAssistant.orderFactsTool())), "tool request");
 			List<ApiToolCall> toolCalls = toolResponse.result().tool_calls();
 			if (toolCalls == null || toolCalls.isEmpty()) {
 				throw new CloudflareAiException("Model returned no tool calls; "
@@ -99,18 +92,14 @@ public class CloudflareSupportAssistant {
 				throw new CloudflareAiException("Model returned a tool call without an ID");
 			}
 			SupportOrderFacts facts = getAuthorizedOrderFacts.get();
-			String factsMessage = "Request category: " + intent
-					+ "\nOrder status: " + facts.status()
-					+ "\nPayment status: " + facts.paymentStatus()
-					+ "\nRider assigned: " + facts.riderAssigned()
-					+ "\nDelay reason: " + facts.delayReason();
+			String factsMessage = SupportAssistant.factsMessage(intent, facts);
 			ApiResponse answerResponse = request(Map.of("messages", List.of(
-					Map.of("role", "system", "content", SYSTEM_PROMPT),
+					Map.of("role", "system", "content", SupportAssistant.SYSTEM_PROMPT),
 					Map.of("role", "user", "content",
 							"Request category: " + intent + ". Answer using the authorized order facts."),
 					Map.of("role", "assistant", "tool_calls", List.of(toolCall)),
 					Map.of("role", "tool", "tool_call_id", toolCall.id(), "content", factsMessage)),
-					"tools", List.of(orderFactsTool())), "answer request");
+					"tools", List.of(SupportAssistant.orderFactsTool())), "answer request");
 			String answer = answerResponse.result() == null ? null : answerResponse.result().response();
 			if (answer == null || answer.isBlank()) {
 				throw new CloudflareAiException("Model returned an empty support answer");
@@ -189,22 +178,6 @@ public class CloudflareSupportAssistant {
 		catch (RestClientException | IllegalStateException ex2) {
 			return "provider error details unavailable";
 		}
-	}
-
-	private static Map<String, Object> orderFactsTool() {
-		return Map.of(
-				"type", "function",
-				"function", Map.of(
-						"name", "get_authorized_order_facts",
-						"description", "Retrieve status, payment status, rider assignment and delay reason for the "
-								+ "order already authorized by the application.",
-						"parameters", Map.of(
-								"type", "object",
-								"properties", Map.of(),
-								"required", List.of())));
-	}
-
-	public record Answer(String text, SupportOrderFacts facts) {
 	}
 
 	private record ApiResponse(boolean success, ApiResult result) {

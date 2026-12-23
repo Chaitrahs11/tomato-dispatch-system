@@ -69,7 +69,8 @@ remaining design and verification work.
   unexpected processing error is no longer swallowed; the transaction rolls
   back and the scheduler logs it, allowing the pending job to be retried.
   Each scheduler cycle processes up to 25 jobs, each in its own transaction.
-- **Offer expiry and retries:** offers expire after 30 seconds by default.
+- **Offer expiry and retries:** offers expire after 30 seconds, after which the
+  worker immediately tries the next eligible rider.
   A timed-out rider is retried only after all nearby, currently eligible riders
   with no prior offer have been tried. Declined riders are excluded. The retry
   delay defaults to 30 seconds and the maximum is 10 offers per order; both are
@@ -79,9 +80,10 @@ remaining design and verification work.
   PostgreSQL transaction. Exhausted jobs are marked FAILED; an operator-facing
   manual-intervention workflow is still needed.
 - **Payments:** verify the signature against the raw request body, check
-  timestamp freshness, and record event IDs transactionally. A valid duplicate
-  must not apply payment twice; reject a reused event ID with a different
-  payload, and check its amount against the order total. Payment status is
+  timestamp freshness, and record event IDs transactionally. An identical
+  replay is rejected without applying payment twice; a reused event ID with a
+  different payload is rejected as a conflict. Check the amount against the
+  order total. Payment status is
   separate from order status; an order cannot transition to `ACCEPTED` until
   payment succeeds.
 - **Record updates:** generate UUIDs in Java and update an order's `updated_at`
@@ -94,13 +96,14 @@ remaining design and verification work.
   comments. Browser reconnects receive a new current snapshot; historical
   replay via event IDs is not implemented. ETA is a straight-line distance
   divided by a configurable assumed average speed, not a road-route estimate.
-- **Support:** the application authorizes access before answering. Optional
-  Cloudflare Workers AI receives only a normalized question category and
+- **Support:** the application authorizes access before answering. The selected
+  optional AI provider (Cloudflare Workers AI by default, or Groq) receives only a normalized question category and
   minimal order facts (status, payment status, rider-assignment flag and delay
   reason), never the raw question, order ID, name, address or coordinates. The
   model is asked to use the allow-listed order-facts tool; provider errors or
   missing credentials fall back to deterministic database-grounded answers.
-  Configure `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to enable it.
+  Configure `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for Cloudflare,
+  or select `TOMATO_AI_PROVIDER=groq` and configure `GROQ_API_TOKEN` for Groq.
 
 The design favors transactional correctness and a simple single deployment.
 Redis and PostgreSQL add operational dependencies, and SSE event delivery
