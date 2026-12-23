@@ -1,7 +1,5 @@
 package com.tomato.dispatch.service;
 
-import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
 
@@ -17,19 +15,6 @@ interface SupportAssistant {
 	boolean isConfigured();
 
 	Optional<Answer> answer(String intent, Supplier<SupportOrderFacts> getAuthorizedOrderFacts);
-
-	static Map<String, Object> orderFactsTool() {
-		return Map.of(
-				"type", "function",
-				"function", Map.of(
-						"name", "get_authorized_order_facts",
-						"description", "Retrieve status, payment status, rider assignment and delay reason for the "
-								+ "order already authorized by the application.",
-						"parameters", Map.of(
-								"type", "object",
-								"properties", Map.of(),
-								"required", List.of())));
-	}
 
 	static String factsMessage(String intent, SupportOrderFacts facts) {
 		return "Request category: " + intent

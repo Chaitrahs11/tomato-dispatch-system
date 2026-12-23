@@ -4,7 +4,7 @@ This document describes the current implementation and its remaining gaps.
 JWT verification, role-based authorization, order and payment APIs, rider
 location ingestion, offers, the PostgreSQL dispatch worker and SSE live
 tracking are implemented. The ETA is a straight-line estimate, not route-aware.
-Support can optionally use Cloudflare Workers AI function calling; if it is
+Support can optionally use Groq tool calling; if it is
 unconfigured or unavailable, deterministic database-grounded answers are used.
 
 ## Code structure
@@ -96,14 +96,15 @@ remaining design and verification work.
   comments. Browser reconnects receive a new current snapshot; historical
   replay via event IDs is not implemented. ETA is a straight-line distance
   divided by a configurable assumed average speed, not a road-route estimate.
-- **Support:** the application authorizes access before answering. The selected
-  optional AI provider (Cloudflare Workers AI by default, or Groq) receives only a normalized question category and
+- **Support:** the application authorizes access before answering. Groq
+  receives only a normalized question category and
   minimal order facts (status, payment status, rider-assignment flag and delay
   reason), never the raw question, order ID, name, address or coordinates. The
   model is asked to use the allow-listed order-facts tool; provider errors or
   missing credentials fall back to deterministic database-grounded answers.
-  Configure `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for Cloudflare,
-  or select `TOMATO_AI_PROVIDER=groq` and configure `GROQ_API_TOKEN` for Groq.
+  Groq uses Spring AI and executes at most one validated, argument-free tool
+  call; reasoning replay is disabled for its follow-up request.
+  Configure `GROQ_API_TOKEN` to enable Groq.
 
 The design favors transactional correctness and a simple single deployment.
 Redis and PostgreSQL add operational dependencies, and SSE event delivery

@@ -82,8 +82,8 @@ mvn test
 ```
 
 The integration tests require PostgreSQL and Redis. To avoid real AI calls
-during tests, ensure the selected AI provider has no token configured. Mocked
-AI tests do not prove that a live provider works.
+during tests, ensure Groq has no token configured. Mocked AI tests do not
+prove that a live provider works.
 
 There is also an opt-in load test with 100 riders and 300 seeded ready orders:
 
@@ -94,9 +94,9 @@ mvn "-Dtest=DispatchLoadIntegrationTests" "-Dtomato.stress=true" test
 Use isolated test databases for this test. It is a local simulation, not a
 live deployment or competition-simulator test.
 
-The provider test classes also contain opt-in live tests using synthetic facts.
-They require provider credentials in the test process, consume provider quota,
-and do not load `.env` automatically.
+The Groq provider test class also contains an opt-in live test using synthetic
+facts. It requires credentials in the test process, consumes provider quota,
+and does not load `.env` automatically.
 
 To test the Groq tool-calling flow from PowerShell without displaying the key:
 
@@ -152,6 +152,8 @@ setup, firewall rules, backups, and monitoring are the deployer's responsibility
 | `TOMATO_JWT_SECRET` | Stable base64-encoded signing key |
 | `TOMATO_PAYMENT_WEBHOOK_SECRET` | Webhook signing secret for the intended test environment |
 | `TOMATO_EVAL_ENABLED` | Set to `true` only for a controlled evaluation |
+| `GROQ_API_TOKEN` | Groq API key; omit to use rule-based support |
+| `GROQ_AI_MODEL` | Optional Groq model override |
 | `PORT` | HTTP port; defaults to `8080` |
 
 Use the Redis **TCP connection details**, not an HTTP REST endpoint. The app
@@ -171,21 +173,21 @@ option guarantees availability or competition performance.
 
 Support returns one of these `answerSource` values:
 
-- `RULE_BASED`: the selected AI provider is not configured.
-- `RULE_BASED_FALLBACK`: the configured provider failed.
-- `AI`: the provider returned an answer.
+- `RULE_BASED`: Groq is not configured.
+- `RULE_BASED_FALLBACK`: Groq failed.
+- `AI`: Groq returned an answer.
 
-Cloudflare is the default provider. Configure `CLOUDFLARE_ACCOUNT_ID` and
-`CLOUDFLARE_API_TOKEN` to use it. To select Groq, configure
-`TOMATO_AI_PROVIDER=groq` and `GROQ_API_TOKEN`. Optional model overrides are
-`CLOUDFLARE_AI_MODEL` and `GROQ_AI_MODEL`.
+Set `GROQ_API_TOKEN` to enable Groq. `GROQ_AI_MODEL` optionally overrides the
+default `openai/gpt-oss-120b` model. Groq uses Spring AI with reasoning replay
+disabled; its order-facts tool can only access facts for the order authorized
+by the application.
 
-Only the selected provider is used. It receives a normalized question category
-and minimal authorized order facts, not the raw question, order ID, name,
-address, or coordinates. Provider tool-calling must be verified with a real
-provider before relying on AI; a standalone model response or mock test is not
-an end-to-end verification. The Groq app integration has mock coverage but has
-not yet been verified end to end with the real provider.
+Groq receives a normalized question category and minimal authorized order
+facts, not the raw question, order ID, name, address, or coordinates. Both an
+isolated Spring AI probe and the application's Groq adapter have completed
+live synthetic tool calls. A real-order application request and deployment
+still need live verification. AI answers can still be incorrect despite
+grounding prompts.
 
 ## Evaluation and API
 

@@ -10,7 +10,6 @@ import java.util.UUID;
 import com.tomato.dispatch.dto.SupportAskRequest;
 import com.tomato.dispatch.dto.SupportAskResponse;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
@@ -21,14 +20,9 @@ public class SupportService {
 	private final JdbcTemplate jdbc;
 	private final SupportAssistant assistant;
 
-	public SupportService(JdbcTemplate jdbc, CloudflareSupportAssistant cloudflare, GroqSupportAssistant groq,
-			@Value("${tomato.ai.provider:cloudflare}") String provider) {
+	public SupportService(JdbcTemplate jdbc, GroqSupportAssistant groq) {
 		this.jdbc = jdbc;
-		this.assistant = switch (provider.toLowerCase(Locale.ROOT)) {
-			case "cloudflare" -> cloudflare;
-			case "groq" -> groq;
-			default -> throw new IllegalArgumentException("Unsupported support AI provider");
-		};
+		this.assistant = groq;
 	}
 
 	public SupportAskResponse ask(Jwt jwt, SupportAskRequest request) {

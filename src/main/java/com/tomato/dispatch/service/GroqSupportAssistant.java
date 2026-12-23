@@ -1,56 +1,66 @@
 package com.tomato.dispatch.service;
 
-import java.util.LinkedHashMap;
+import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
 
+import com.openai.errors.OpenAIException;
+import com.openai.errors.OpenAIServiceException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.SystemMessage;
+import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.model.tool.ToolCallingManager;
+import org.springframework.ai.openai.OpenAiChatModel;
+import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.ai.support.ToolCallbacks;
+import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.ai.tool.execution.ToolExecutionException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
-import org.springframework.web.client.RestClientResponseException;
-
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class GroqSupportAssistant implements SupportAssistant {
 
 	private static final Logger log = LoggerFactory.getLogger(GroqSupportAssistant.class);
-	private static final String ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
+	private static final ObjectMapper MAPPER = new ObjectMapper();
+	private static final String BASE_URL = "https://api.groq.com/openai/v1";
+	private static final String TOOL_NAME = "get_authorized_order_facts";
 
-	private final RestClient client;
-	private final String apiToken;
-	private final String model;
+	private final OpenAiChatModel chatModel;
+	private final OpenAiChatOptions options;
+	private final ToolCallingManager toolCallingManager = ToolCallingManager.builder()
+			.resolutionFallbackEnabled(false).build();
 
 	@Autowired
 	public GroqSupportAssistant(@Value("${tomato.ai.groq.api-token:}") String apiToken,
 			@Value("${tomato.ai.groq.model:openai/gpt-oss-120b}") String model) {
-		this(createClient(), apiToken, model);
+		this(BASE_URL, apiToken, model);
 	}
 
-	GroqSupportAssistant(RestClient client, String apiToken, String model) {
-		this.client = client;
-		this.apiToken = apiToken;
-		this.model = model;
-	}
-
-	private static RestClient createClient() {
-		SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-		factory.setConnectTimeout(5000);
-		factory.setReadTimeout(30000);
-		return RestClient.builder().requestFactory(factory).build();
+	GroqSupportAssistant(String baseUrl, String apiToken, String model) {
+		if (apiToken.isBlank()) {
+			this.options = null;
+			this.chatModel = null;
+		}
+		else {
+			this.options = OpenAiChatOptions.builder().baseUrl(baseUrl).apiKey(apiToken).model(model)
+					.timeout(Duration.ofSeconds(30)).maxRetries(0).replayReasoningContent(false).build();
+			this.chatModel = OpenAiChatModel.builder().options(options).build();
+		}
 	}
 
 	@Override
 	public boolean isConfigured() {
-		return !apiToken.isBlank();
+		return chatModel != null;
 	}
 
 	@Override
@@ -58,86 +68,100 @@ public class GroqSupportAssistant implements SupportAssistant {
 		if (!isConfigured()) {
 			return Optional.empty();
 		}
+		var tool = new AuthorizedFactsTool(intent);
+		var requestOptions = options.mutate()
+				.toolCallbacks(ToolCallbacks.from(tool)).build();
+		var prompt = new Prompt(List.of(new SystemMessage(SYSTEM_PROMPT),
+				new UserMessage("Request category: " + intent
+						+ ". Call get_authorized_order_facts before answering.")), requestOptions);
 		try {
-			Map<String, Object> system = Map.of("role", "system", "content", SupportAssistant.SYSTEM_PROMPT);
-			Map<String, Object> user = Map.of("role", "user", "content",
-					"Request category: " + intent + ". Call get_authorized_order_facts before answering.");
-			ApiMessage first = request(Map.of("model", model, "messages", List.of(system, user),
-					"tools", List.of(SupportAssistant.orderFactsTool()), "tool_choice", "required"), "tool request");
-			if (first.tool_calls() == null || first.tool_calls().size() != 1) {
-				throw new GroqAiException("Model did not request exactly one tool");
-			}
-			ApiToolCall toolCall = first.tool_calls().get(0);
-			if (toolCall == null || !"function".equals(toolCall.type()) || toolCall.function() == null
-					|| !"get_authorized_order_facts".equals(toolCall.function().name())) {
-				throw new GroqAiException("Model requested an unauthorized or malformed tool");
-			}
-			if (toolCall.id() == null || toolCall.id().isBlank()) {
-				throw new GroqAiException("Model returned a tool call without an ID");
-			}
+			ChatResponse first = request(prompt);
+			AssistantMessage message = singleMessage(first);
+			validateToolCall(message);
+
 			SupportOrderFacts facts = getAuthorizedOrderFacts.get();
-			Map<String, Object> assistantMessage = new LinkedHashMap<>();
-			assistantMessage.put("role", "assistant");
-			assistantMessage.put("content", first.content());
-			assistantMessage.put("tool_calls", List.of(toolCall));
-			Map<String, Object> toolMessage = Map.of("role", "tool", "tool_call_id", toolCall.id(),
-					"content", SupportAssistant.factsMessage(intent, facts));
-			ApiMessage second = request(Map.of("model", model,
-					"messages", List.of(system, user, assistantMessage, toolMessage),
-					"tools", List.of(SupportAssistant.orderFactsTool()), "tool_choice", "none"), "answer request");
-			if (second.content() == null || second.content().isBlank()) {
-				throw new GroqAiException("Model returned an empty support answer");
+			tool.setFacts(facts);
+			var execution = toolCallingManager.executeToolCalls(prompt, first);
+			ChatResponse second = request(new Prompt(execution.conversationHistory(), requestOptions));
+			AssistantMessage answer = singleMessage(second);
+			if (answer.hasToolCalls() || answer.getText() == null || answer.getText().isBlank()) {
+				throw new InvalidProviderResponse("Model returned no final answer");
 			}
-			return Optional.of(new Answer(second.content().trim(), facts));
+			return Optional.of(new Answer(answer.getText().trim(), facts));
 		}
-		catch (GroqAiException ex) {
-			log.warn("Groq AI failed; using rule-based support answer ({})", ex.getMessage());
-			return Optional.empty();
+		catch (OpenAIServiceException ex) {
+			log.warn("Groq AI failed; using rule-based support answer (HTTP {})", ex.statusCode());
 		}
-		catch (RestClientException ex) {
+		catch (OpenAIException | ToolExecutionException ex) {
 			log.warn("Groq AI failed; using rule-based support answer ({})", ex.getClass().getSimpleName());
-			return Optional.empty();
 		}
+		catch (InvalidProviderResponse ex) {
+			log.warn("Groq AI failed; using rule-based support answer ({})", ex.getMessage());
+		}
+		return Optional.empty();
 	}
 
-	private ApiMessage request(Map<String, Object> body, String phase) {
-		ApiResponse response;
+	private ChatResponse request(Prompt prompt) {
 		try {
-			response = client.post().uri(ENDPOINT)
-					.header("Authorization", "Bearer " + apiToken)
-					.contentType(MediaType.APPLICATION_JSON)
-					.body(body)
-					.retrieve()
-					.body(ApiResponse.class);
+			return chatModel.call(prompt);
 		}
-		catch (RestClientResponseException ex) {
-			throw new GroqAiException(phase + " returned HTTP " + ex.getStatusCode().value());
+		catch (IllegalArgumentException ex) {
+			throw new InvalidProviderResponse("Provider request could not be constructed");
 		}
-		if (response == null || response.choices() == null || response.choices().size() != 1
-				|| response.choices().get(0) == null || response.choices().get(0).message() == null) {
-			throw new GroqAiException("Model returned an invalid response");
+	}
+
+	private static AssistantMessage singleMessage(ChatResponse response) {
+		if (response == null || response.getResults().size() != 1
+				|| response.getResult() == null || response.getResult().getOutput() == null) {
+			throw new InvalidProviderResponse("Model returned an invalid response");
 		}
-		return response.choices().get(0).message();
+		return response.getResult().getOutput();
 	}
 
-	private record ApiResponse(List<ApiChoice> choices) {
+	private static void validateToolCall(AssistantMessage message) {
+		var calls = message.getToolCalls();
+		if (calls.size() != 1) {
+			throw new InvalidProviderResponse("Model did not request exactly one tool");
+		}
+		var call = calls.get(0);
+		if (!"function".equals(call.type()) || !TOOL_NAME.equals(call.name())
+				|| call.id() == null || call.id().isBlank() || call.arguments() == null) {
+			throw new InvalidProviderResponse("Model requested an unauthorized or malformed tool");
+		}
+		try {
+			JsonNode arguments = MAPPER.readTree(call.arguments());
+			if (arguments == null || !arguments.isObject() || !arguments.isEmpty()) {
+				throw new InvalidProviderResponse("Model requested the tool with invalid arguments");
+			}
+		}
+		catch (JacksonException ex) {
+			throw new InvalidProviderResponse("Model requested the tool with invalid arguments");
+		}
 	}
 
-	private record ApiChoice(ApiMessage message) {
+	public static final class AuthorizedFactsTool {
+
+		private final String intent;
+		private SupportOrderFacts facts;
+
+		AuthorizedFactsTool(String intent) {
+			this.intent = intent;
+		}
+
+		void setFacts(SupportOrderFacts facts) {
+			this.facts = facts;
+		}
+
+		@Tool(name = TOOL_NAME, description = "Retrieve status, payment status, rider assignment and delay reason "
+				+ "for the order already authorized by the application.")
+		public String getAuthorizedOrderFacts() {
+			return SupportAssistant.factsMessage(intent, facts);
+		}
 	}
 
-	private record ApiMessage(String content, List<ApiToolCall> tool_calls) {
-	}
+	private static final class InvalidProviderResponse extends RuntimeException {
 
-	private record ApiToolCall(String id, String type, ApiToolFunction function) {
-	}
-
-	private record ApiToolFunction(String name, JsonNode arguments) {
-	}
-
-	private static final class GroqAiException extends RuntimeException {
-
-		private GroqAiException(String message) {
+		InvalidProviderResponse(String message) {
 			super(message);
 		}
 	}
