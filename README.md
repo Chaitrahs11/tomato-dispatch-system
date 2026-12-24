@@ -139,21 +139,44 @@ does not independently verify every concurrent assignment or historical
 capacity on the server. A passing run alone is not proof of the evaluation
 result. Use the printed run ID to identify the synthetic payment events.
 
-#### Recorded deployed run
+#### Live Google Cloud deployment
 
-On 2026-12-23, a user ran the 300-order variant against the Render test
-deployment with Render Key Value. The simulator used four concurrent order
-creation flows and 100 moving riders (run ID
-`da357763-7eb0-4667-938a-4b762122ce20`).
+- Swagger UI: https://tomato-dispatch-454000375857.asia-south1.run.app/swagger-ui/index.html
+- Runs on Google Cloud Run (asia-south1), with Cloud SQL for PostgreSQL and
+  Memorystore for Redis.
+- Evaluation actors (`TOMATO_EVAL_ENABLED`) are enabled only during evaluator
+  testing and are turned off otherwise.
 
-- All 300 orders were delivered in 315.672 seconds from the start of order
-  creation; the whole run, including actor setup, took 342.7 seconds.
-- A post-run database check found 300 paid and delivered orders, zero orders
-  with multiple accepted offers, and zero participating riders currently
-  over capacity. The capacity check was a snapshot, not a history of the run.
+To run the simulator against it:
 
-Two-minute goal: not met (315.7 s for 300 orders). This was our simulator,
-not the evaluator's, and its workload and environment may differ.
+```powershell
+$env:TOMATO_PAYMENT_WEBHOOK_SECRET = "<webhook secret from the deployer>"
+node .\scripts\simulate.cjs --url https://tomato-dispatch-454000375857.asia-south1.run.app --orders 300
+```
+
+#### Recorded Google Cloud run
+
+On 2026-12-24, a 300-order run against a Google Cloud Run deployment
+(Cloud SQL and Memorystore) met the two-minute target (run ID
+`d0716bca-f4fa-435e-ad3d-f115600a65d5`).
+
+- 300/300 orders were delivered and 100/100 riders moved, with 1,400 location
+  pings and zero expected offer conflicts.
+- All 300 orders were confirmed delivered within 120 seconds.
+- Load time, from the start of order creation to the last delivery, was 69.7
+  seconds; the whole run took 78.3 seconds, including actor setup.
+
+Simulator output:
+
+```text
+COMPLETE: 300/300 orders delivered; 100/100 riders moved; 1400 location pings; 0 expected offer conflicts; 78.3 seconds total.
+LOAD_TIME: 69.699 seconds from starting order creation to last delivery.
+TWO_MINUTE_TARGET: MET; 300/300 confirmed within 120.000 seconds.
+RUN_ID: d0716bca-f4fa-435e-ad3d-f115600a65d5
+```
+
+This was a single run of the simulator. Results depend on hosting and may vary
+between runs.
 
 The Groq provider test class also contains an opt-in live test using synthetic
 facts. It requires credentials in the test process, consumes provider quota,
