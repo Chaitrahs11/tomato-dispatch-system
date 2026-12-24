@@ -15,24 +15,27 @@ Code is organized by layer: `controller`, `service`, `repository`, `entity`,
 ## Overview
 
 ```text
- Customers, restaurants and riders
-                 |
-                 v
-       Spring Boot HTTP API + JWT
-         |       |       |       |
-         |       |       |       +--> SSE tracking and ETA
-         |       |       +----------> Grounded support tools
-         |       +------------------> Location ingestion
-         v                              |
-  Orders and payments                   v
-         |                         Redis GEO
-         v                    locations and freshness
-    PostgreSQL                          ^
- orders, payments, offers,              |
- riders and dispatch jobs               |
-         |                              |
-         v                              |
-  Async dispatch worker ----------------+
+ Customers, restaurants, riders       Payment provider (mock webhook)
+            |  REST and SSE                  |  signed webhook
+            v                                v
+ +--------------------------------------------------------------+
+ |  Spring Boot HTTP API + JWT                                  |
+ |  (same deployable as the async dispatch worker)              |
+ +--------------------------------------------------------------+
+        |                     |                       |
+        | orders, payments,   | rider location pings  | support question
+        | webhook events      | and SSE positions     | (order facts only)
+        v                     v                       v
+ +-----------------+   +-----------------+   +------------------+
+ |   PostgreSQL    |   |    Redis GEO    |   | Groq (optional)  |
+ | orders, payments|   | locations and   |   | minimal facts,   |
+ | offers, riders, |   | freshness       |   | never raw text   |
+ | dispatch jobs   |   +-----------------+   +------------------+
+ +-----------------+
+          ^                    ^
+          | jobs and offers    | nearby rider searches
+          |                    |
+          +--- Async dispatch worker ---+
 ```
 
 The API and worker can run in one deployable. Dispatch runs from a durable
